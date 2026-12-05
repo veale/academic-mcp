@@ -51,7 +51,8 @@ async def search_core(
         # CORE rejects field-existence filters (`_exists_:fullText` gives
         # HTTP 500 since late 2026), so records without a file are dropped
         # below instead.
-        q = 'title:"{}"'.format(title.replace('"', " "))
+        # Punctuation inside the phrase (":", "'", "?") also gives HTTP 500.
+        q = 'title:"{}"'.format(" ".join(re.sub(r"[^\w\s-]", " ", title).split()))
     else:
         return []
 

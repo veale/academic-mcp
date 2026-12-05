@@ -2972,6 +2972,8 @@ def _format_provenance(fa) -> str:
     for warning in fa.content_warnings or []:
         lines.append(f"⚠ {warning}")
     meta = fa.metadata or {}
+    if meta.get("published_in"):
+        lines.append(f"Published version (library catalogue): {meta['published_in']}")
     if meta.get("zotero_key"):
         handle = f"Zotero item: {meta['zotero_key']}"
         if meta.get("attachment_key"):

@@ -8,6 +8,7 @@ in-flight coalescing (:mod:`cache`) on the read-only search endpoints.
 import asyncio
 import httpx
 import logging
+import re
 from typing import Any
 
 from .cache import ttl_cached
@@ -616,6 +617,63 @@ def _primo_build_q(query: str) -> str:
     # Strip any unknown field prefixes so Primo doesn't choke
     clean = _re.sub(r'\b\w+:', '', query).strip()
     return f"any,contains,{clean or query}"
+
+
+_PRIMO_LINK = re.compile(r"\$\$U(\S+?)\$\$")
+
+
+async def primo_title_records(title: str, limit: int = 5) -> list[dict]:
+    """Primo records whose title is exactly *title*, with where they are held.
+
+    Primo's central index names the databases holding each record
+    ("HeinOnline Law Journal Library", "LexisPlusUK International Legal")
+    and gives the published citation (journal, volume, first page), which
+    SSRN's "Published in" line rarely passes on to OpenAlex. Records may
+    also carry a free repository link (eScholarship, Digital Commons).
+
+    Returns dicts: title, journal, volume, spage, year, doi, authors,
+    sources, free_urls. [] when Primo is not configured or fails.
+    """
+    if not config.primo_domain or not config.primo_vid or not title:
+        return []
+    params = {
+        "q": "title,exact," + re.sub(r"[,;]", " ", title),
+        "vid": config.primo_vid, "tab": config.primo_tab,
+        "scope": config.primo_search_scope, "limit": limit, "offset": 0,
+    }
+    url = f"https://{config.primo_domain}/primaws/rest/pub/pnxs"
+    data = None
+    for client in ([_proxied_client()] if config.gost_proxy_url else []) + [_client()]:
+        try:
+            resp = await _request_with_retry(client, "GET", url, params=params)
+            if resp.status_code == 200:
+                data = resp.json()
+                break
+        except Exception as exc:
+            logger.debug("Primo title lookup failed for %r: %s", title[:60], exc)
+    out: list[dict] = []
+    for doc in (data or {}).get("docs") or []:
+        pnx = doc.get("pnx") or {}
+        add, disp, links = pnx.get("addata") or {}, pnx.get("display") or {}, pnx.get("links") or {}
+        free = []
+        for key in ("linktorsrc", "linktopdf"):
+            for raw in links.get(key) or []:
+                m = _PRIMO_LINK.search(raw)
+                if m and "free_for_read" in raw:
+                    free.append(m.group(1))
+        first = lambda v: (v or [""])[0]
+        out.append({
+            "title": first(add.get("atitle")) or first(disp.get("title")),
+            "journal": first(add.get("jtitle")),
+            "volume": first(add.get("volume")),
+            "spage": first(add.get("spage")),
+            "year": first(add.get("date"))[:4],
+            "doi": first(add.get("doi")),
+            "authors": [a for a in (add.get("au") or add.get("aulast") or disp.get("creator") or []) if a],
+            "sources": list(disp.get("source") or []),
+            "free_urls": free,
+        })
+    return out
 
 
 @ttl_cached("primo_search")

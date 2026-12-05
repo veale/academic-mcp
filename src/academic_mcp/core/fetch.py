@@ -12,6 +12,7 @@ import asyncio
 import contextvars
 import hashlib
 import logging
+import re
 from pathlib import Path
 
 import httpx
@@ -119,7 +120,7 @@ def _is_zotero_source(source: str) -> bool:
     return (source or "").lower().startswith(("zotero_", "sqlite_"))
 
 
-_SEARCH_DERIVED_SOURCES = ("web_search", "core.ac.uk", "core_source_url", "heinonline")
+_SEARCH_DERIVED_SOURCES = ("web_search", "core.ac.uk", "core_source_url", "heinonline", "primo_free")
 
 
 _HTML_SOURCES = ("html_extraction", "desktop_browser_html", "ssrn_cookies_html")
@@ -301,21 +302,134 @@ async def _is_auto_imported(doi: str | None, zotero_key: str | None) -> bool:
         return False
 
 
-async def _same_work(title: str | None, doi: str) -> bool:
-    """Whether *doi* is registered under (a variant of) *title*; True if unknown."""
+async def _same_work(title: str | None, doi: str, strict: bool = False) -> bool:
+    """Whether *doi* is registered under (a variant of) *title*.
+
+    By default an unclear comparison counts as the same work (the DOI came
+    from the work's own record). With *strict* — for a DOI found by title
+    search — only a positive title match does: "The Lost World of
+    Administrative Law" was once remapped to "Citation networks in
+    administrative law books ...", and the publisher page then vouched for
+    its own DOI.
+    """
     if not title:
-        return True
+        return not strict
     titles = await _published_titles(doi)
     if not titles:
-        return True
+        return not strict
     verdicts = [identity._compare_titles(title, t) for t in titles]
     if any(v and v[0] == identity.PASS for v in verdicts):
         return True
+    if strict:
+        logger.warning("Not following %s: registered as %r, not clearly %r", doi, titles[0][:80], title[:80])
+        return False
     if any(v and v[0] == identity.MISMATCH for v in verdicts):
         logger.warning("Not following %s: registered as %r, not %r", doi, titles[0][:80], title[:80])
         return False
     return True
 
+
+def _surname(name: str) -> str:
+    """Folded surname from "Last, First" or "First Last"."""
+    name = (name or "").strip()
+    last = name.split(",")[0] if "," in name else (name.split() or [""])[-1]
+    return identity._fold(last).strip()
+
+
+async def _ssrn_primo_matches(title: str, ssrn_doi: str) -> list[dict]:
+    """Primo records for an SSRN paper: same title, and no conflicting authors.
+
+    Fetching from SSRN itself almost never works, but the library catalogue
+    often holds the published version (journal, volume, first page, DOI,
+    the databases indexing it) and sometimes a free repository copy. Each
+    record gets ``author_match``: True when a surname agrees with OpenAlex's
+    authors for the SSRN DOI (records whose authors all differ are dropped).
+    """
+    try:
+        records = await apis.primo_title_records(title)
+    except Exception as exc:
+        logger.debug("Primo title lookup failed for %s: %s", ssrn_doi, exc)
+        return []
+    if not records:
+        return []
+    surnames: set[str] = set()
+    try:
+        work = await apis.openalex_work(ssrn_doi)
+        surnames = {_surname((a.get("author") or {}).get("display_name") or "")
+                    for a in (work or {}).get("authorships") or []} - {""}
+    except Exception as exc:
+        logger.debug("OpenAlex authors for %s unavailable: %s", ssrn_doi, exc)
+    matches = []
+    for rec in records:
+        verdict = identity._compare_titles(title, rec.get("title") or "")
+        if not verdict or verdict[0] != identity.PASS:
+            continue
+        theirs = {_surname(a) for a in rec.get("authors") or []} - {""}
+        if surnames and theirs and not (surnames & theirs):
+            continue
+        matches.append({**rec, "author_match": bool(surnames & theirs)})
+    return matches
+
+
+_SMALL_WORDS = {"of", "and", "the", "for", "on", "in", "at", "to", "a", "an", "de", "du", "la", "le", "des", "und"}
+
+
+def _journal_case(name: str) -> str:
+    """Catalogue journal names ("TEXAS LAW REVIEW", "The Yale law journal") in title case."""
+    shouting = name.isupper()
+    out = []
+    for i, w in enumerate(name.split()):
+        low = w.lower()
+        if i and low in _SMALL_WORDS:
+            out.append(low)
+        elif w.islower() or shouting:
+            out.append(low[:1].upper() + low[1:])
+        else:
+            out.append(w)  # mixed case or an acronym ("UCLA", "I.CON")
+    return " ".join(out)
+
+
+def _published_in(matches: list[dict]) -> str:
+    """'Texas Law Review 92, 1137 (2014)' from the best-described Primo match."""
+    for rec in sorted(matches, key=lambda r: (not r.get("author_match"), not r.get("volume"))):
+        journal = (rec.get("journal") or "").strip()
+        if not journal or "ssrn" in journal.lower():
+            continue
+        journal = _journal_case(journal)
+        cite = journal
+        if rec.get("volume"):
+            cite += f" {rec['volume']}"
+            if rec.get("spage"):
+                cite += f", {rec['spage']}"
+        if rec.get("year"):
+            cite += f" ({rec['year']})"
+        if rec.get("doi"):
+            cite += f", doi:{rec['doi']}"
+        return cite
+    return ""
+
+
+def _ssrn_law_reason(oa_paper: dict | None, matches: list[dict]) -> str:
+    """Why an SSRN paper looks like legal scholarship, or "".
+
+    SSRN's "Published in" line rarely reaches OpenAlex, so three records are
+    read: OpenAlex's topic (Law subfield 3308), the journal names of its other
+    locations, and the matched Primo records (the databases holding them, e.g.
+    "HeinOnline Law Journal Library", and their journal).
+    """
+    topic = ((oa_paper or {}).get("primary_topic") or {}).get("subfield") or {}
+    if str(topic.get("id") or "").rstrip("/").endswith("/" + apis.OPENALEX_LAW_SUBFIELD):
+        return "OpenAlex classifies it under Law"
+    for loc in (oa_paper or {}).get("locations") or []:
+        name = ((loc or {}).get("source") or {}).get("display_name") or ""
+        if name and web_search._looks_like_law_review({"venue": name}):
+            return f"also published in {name}"
+    for rec in matches:
+        if any("heinonline" in s.lower() for s in rec.get("sources") or []):
+            return f"Primo lists it in HeinOnline ({rec.get('journal') or 'law journal'})"
+        if rec.get("journal") and web_search._looks_like_law_review({"venue": rec["journal"]}):
+            return f"Primo has it in {rec['journal']}"
+    return ""
 
 async def _published_titles(doi: str) -> list[str]:
     try:
@@ -1157,6 +1271,18 @@ async def _resolve_short_doi(doi: str) -> str:
     return doi
 
 
+_SSRN_URL = re.compile(
+    r"^https?://(?:[\w-]+\.)*ssrn\.com/.*?(?:abstract(?:_?id)?=|/abstract=)(\d{4,9})\b",
+    re.IGNORECASE,
+)
+
+
+def _ssrn_doi_for_url(url: str) -> str | None:
+    """The SSRN DOI for an SSRN paper link (abstract page or PDF delivery)."""
+    m = _SSRN_URL.match(url or "")
+    return f"10.2139/ssrn.{m.group(1)}" if m else None
+
+
 # ---------------------------------------------------------------------------
 # Main fetch pipeline
 # ---------------------------------------------------------------------------
@@ -1227,6 +1353,13 @@ async def _fetch_article(
             logger.info("URL %s matches Zotero item %s; using the library copy first", url, _item.key)
             zotero_key = _item.key
             doi = _item.DOI or None
+    if not doi and url and _ssrn_doi_for_url(url):
+        # An SSRN link takes the SSRN DOI route: published-version remap, open
+        # copies, then CORE (law-school repositories often hold the same paper
+        # as a born-digital file), none of which the generic URL tier tries.
+        doi = _ssrn_doi_for_url(url)
+        logger.info("SSRN URL %s → %s", url, doi)
+        url = None
     if zotero_key and not doi:
         # Synthesize a stable cache key so the article cache works uniformly.
         doi = f"zotero:{zotero_key}"
@@ -1625,6 +1758,8 @@ async def _fetch_article(
                     # any OA PDF URLs before doing any network fetching.  We skip this
                     # when re-entering the pipeline via a remap (to avoid recursion).
                     _ssrn_remap: dict | None = None
+                    _primo_matches: list[dict] = []
+                    _published_note = ""
                     if doi.startswith("10.2139/ssrn.") and not _original_ssrn_doi:
                         async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as _c:
                             _ssrn_remap = await apis.resolve_ssrn_doi(doi, _c)
@@ -1663,7 +1798,7 @@ async def _fetch_article(
                                 )
                             if (
                                 _title_remap and _title_remap.get("published_doi")
-                                and await _same_work(_ssrn_remap["title"], _title_remap["published_doi"])
+                                and await _same_work(_ssrn_remap["title"], _title_remap["published_doi"], strict=True)
                             ):
                                 logger.info(
                                     "SSRN title search %r → %s",
@@ -1676,6 +1811,42 @@ async def _fetch_article(
                                     use_proxy=use_proxy, pages=pages_str, source=source,
                                     _original_ssrn_doi=doi,
                                 )
+
+                        # The library catalogue often holds the published
+                        # version, or a free repository copy, of an SSRN paper.
+                        if result is None and (_ssrn_remap or {}).get("title"):
+                            _primo_matches = await _ssrn_primo_matches(_ssrn_remap["title"], doi)
+                            _published_note = _published_in(_primo_matches)
+                            if _published_note:
+                                logger.info("SSRN %s published as %s (Primo)", doi, _published_note)
+                                _current_ctx().expected.setdefault("published_in", _published_note)
+                            _free_tried: set[str] = set()
+                            for _rec in _primo_matches:
+                                for _free in _rec.get("free_urls") or []:
+                                    if result is not None or _free in _free_tried or len(_free_tried) >= 2:
+                                        continue
+                                    _free_tried.add(_free)
+                                    _free_path = await pdf_fetcher.fetch_direct(_free)
+                                    if _free_path:
+                                        result = await _cache_pdf_and_return(
+                                            _free_path, doi, "primo_free",
+                                            pages_str, mode, section_name, range_start, range_end,
+                                        )
+                            for _rec in _primo_matches:
+                                _pdoi = (_rec.get("doi") or "").lower().strip()
+                                if (
+                                    result is None and _pdoi and _rec.get("author_match")
+                                    and not _pdoi.startswith("10.2139/")
+                                    and await _same_work(_ssrn_remap["title"], _pdoi, strict=True)
+                                ):
+                                    logger.info("SSRN %s → %s (Primo, title and author match)", doi, _pdoi)
+                                    result = await fetch_article(
+                                        _ArticleId(doi=_pdoi),
+                                        mode=mode, section=section_name,
+                                        range_start=range_start, range_end=range_end,
+                                        use_proxy=use_proxy, pages=pages_str, source=source,
+                                        _original_ssrn_doi=doi,
+                                    )
 
                     # ── Step 1: Gather candidate PDF URLs from external APIs ────────
                     s2_paper = None
@@ -1935,8 +2106,16 @@ async def _fetch_article(
                                     break
 
                     # ── Step 6: HeinOnline (law review + institutional proxy) ────────
-                    if result is None and web_search._looks_like_law_review(cite_meta):
-                        _hein_title = cite_meta.get("title") or (_ssrn_remap or {}).get("title")
+                    # SSRN papers carry no journal ("SSRN Electronic Journal"),
+                    # so law papers there are recognised from other records.
+                    _hein_title = cite_meta.get("title") or (_ssrn_remap or {}).get("title")
+                    _is_law = web_search._looks_like_law_review(cite_meta)
+                    if result is None and not _is_law and _hein_title and doi.startswith("10.2139/ssrn."):
+                        _law_reason = _ssrn_law_reason(oa_paper, _primo_matches)
+                        _is_law = bool(_law_reason)
+                        if _is_law:
+                            logger.info("SSRN %s looks like law (%s); trying HeinOnline", doi, _law_reason)
+                    if result is None and _is_law:
                         if _hein_title:
                             _hein_path = await web_search.fetch_from_heinonline(_hein_title)
                             if _hein_path:
@@ -1994,8 +2173,13 @@ async def _fetch_article(
                             _ssrn_id = _original_doi.rsplit(".", 1)[-1]
                             _ssrn_url = f"https://papers.ssrn.com/sol3/papers.cfm?abstract_id={_ssrn_id}"
                             _pub_note = ""
-                            if (_ssrn_remap or {}).get("published_doi"):
+                            if _published_note:
                                 _pub_note = (
+                                    f"\n\nPublished version (library catalogue): {_published_note}. "
+                                    "The library or HeinOnline may hold it; search for it by title.\n"
+                                )
+                            if (_ssrn_remap or {}).get("published_doi"):
+                                _pub_note += (
                                     "\n\nNote: this paper may also be published as "
                                     f"https://doi.org/{_ssrn_remap['published_doi']} — "
                                     "try fetch_fulltext on that DOI if available.\n"

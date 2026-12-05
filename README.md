@@ -785,6 +785,29 @@ When a published DOI is found, the pipeline re-enters transparently with the jou
 
 This also applies to `batch_sections` (SSRN DOIs in the list are remapped before the parallel fetch) and `search_in_article` (SSRN cache misses try the remapped DOI).
 
+SSRN links (`papers.ssrn.com/...abstract_id=N`, `ssrn.com/abstract=N`) passed as `url` take this
+same route under their SSRN DOI instead of the generic URL tier.
+
+A DOI found only by **title search** is followed only when its registered title positively
+matches the SSRN title. An unclear comparison once remapped "The Lost World of Administrative
+Law" to an unrelated article, and the publisher page then vouched for its own DOI.
+
+**Library catalogue (Primo).** Fetching from SSRN itself almost never works, and SSRN's
+"Published in" line rarely reaches OpenAlex. So when none of the steps above produced the text,
+Primo is searched for the exact title, for every SSRN paper and not only law. A record is used
+only if its title matches and its authors don't conflict with OpenAlex's. From the matched
+records:
+
+- free repository copies Primo lists (eScholarship, Digital Commons) are downloaded and
+  identity-checked;
+- a published DOI is followed only with an author match and a positive title match;
+- the published citation is shown ("Published version (library catalogue): Texas Law Review 92,
+  1137 (2014)") with the text, or in the message when nothing could be fetched.
+
+Later in the pipeline, after CORE, an SSRN paper is treated as law, and looked up on HeinOnline
+by title, when OpenAlex classifies it under Law, one of its other locations is a law journal,
+or a matched Primo record is indexed by HeinOnline or sits in a law journal.
+
 ## CORE.ac.uk
 
 [CORE](https://core.ac.uk) aggregates 300M+ metadata records and 40M+ full-text PDFs from institutional repositories worldwide. It is queried after direct HTTP (Unpaywall/S2/OpenAlex) fails:

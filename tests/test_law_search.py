@@ -315,7 +315,7 @@ async def test_core_title_search_has_no_exists_filter(monkeypatch):
             ]}, request=httpx.Request("GET", url))
 
     hits = await core_api.search_core(title='How "Qualified" Immunity Fails', client=Client())
-    assert "_exists_" not in seen["q"] and seen["q"].startswith('title:"How  Qualified  Immunity Fails"')
+    assert "_exists_" not in seen["q"] and seen["q"] == 'title:"How Qualified Immunity Fails"'
     assert seen["url"].endswith("/search/works/")
     assert [h["core_id"] for h in hits] == [2]
 
@@ -365,3 +365,112 @@ async def test_core_download_passes_cloudflare_with_stealth_browser(monkeypatch,
     monkeypatch.setattr(pdf_fetcher, "fetch_with_scrapling", browser)
     path = await core_api.download_from_core(1, "https://core.ac.uk/download/484254864.pdf", Client())
     assert path == tmp_path / "x.pdf"
+
+
+def test_ssrn_urls_map_to_ssrn_doi():
+    from academic_mcp.core.fetch import _ssrn_doi_for_url as f
+    assert f("https://papers.ssrn.com/sol3/papers.cfm?abstract_id=3867634") == "10.2139/ssrn.3867634"
+    assert f("https://ssrn.com/abstract=3867634") == "10.2139/ssrn.3867634"
+    assert f("https://papers.ssrn.com/sol3/Delivery.cfm/SSRN_ID3867634_code1.pdf?abstractid=3867634&mirid=1") \
+        == "10.2139/ssrn.3867634"
+    assert f("https://example.com/?abstract_id=3867634") is None
+    assert f("https://papers.ssrn.com/sol3/cf_dev/AbsByAuth.cfm?per_id=12345") is None
+
+
+# ── SSRN law papers: signals, Primo free copies, strict title remaps ─────
+
+async def test_ssrn_primo_matches_need_title_and_no_author_conflict(monkeypatch):
+    from academic_mcp.core import fetch
+
+    async def primo(title, limit=5):
+        return [
+            {"title": "The Lost World of Administrative Law", "journal": "Texas law review", "volume": "92",
+             "spage": "1137", "year": "2014", "doi": "", "authors": ["Mashaw, Jerry L"],
+             "sources": ["ProQuest Central", "HeinOnline Law Journal Library"], "free_urls": []},
+            {"title": "The Lost World of Administrative Law", "journal": "TEXAS LAW REVIEW", "authors": [],
+             "sources": ["eScholarship Repository"],
+             "free_urls": ["https://escholarship.org/content/qt4mp4w888/qt4mp4w888.pdf"]},
+            {"title": "The Lost World of Administrative Law", "journal": "Revista de direito administrativo",
+             "doi": "10.12660/rda.v282.2023.90154", "authors": ["Silva, Ana"], "sources": [], "free_urls": []},
+            {"title": "Citation networks in administrative law books", "journal": "X", "authors": ["Mashaw, J"],
+             "sources": ["HeinOnline Law Journal Library"], "free_urls": ["https://wrong.example/x.pdf"]},
+        ]
+
+    async def oa(doi):
+        return {"authorships": [{"author": {"display_name": "Jerry L. Mashaw"}}]}
+
+    monkeypatch.setattr(apis, "primo_title_records", primo)
+    monkeypatch.setattr(apis, "openalex_work", oa)
+    matches = await fetch._ssrn_primo_matches("The Lost World of Administrative Law", "10.2139/ssrn.2395276")
+    assert [m["journal"] for m in matches] == ["Texas law review", "TEXAS LAW REVIEW"]
+    assert [m["author_match"] for m in matches] == [True, False]
+    assert fetch._published_in(matches) == "Texas Law Review 92, 1137 (2014)"
+    reason = fetch._ssrn_law_reason({"primary_topic": {}}, matches)
+    assert "HeinOnline" in reason and "Texas law review" in reason
+
+
+def test_ssrn_law_reason_from_openalex():
+    from academic_mcp.core import fetch
+
+    oa = {"primary_topic": {"subfield": {"id": "https://openalex.org/subfields/3308"}}}
+    assert fetch._ssrn_law_reason(oa, []) == "OpenAlex classifies it under Law"
+    oa = {"primary_topic": {}, "locations": [{"source": {"display_name": "SSRN Electronic Journal"}},
+                                              {"source": {"display_name": "Texas Law Review"}}]}
+    assert "Texas Law Review" in fetch._ssrn_law_reason(oa, [])
+    assert fetch._ssrn_law_reason({"primary_topic": {}}, []) == ""
+
+
+async def test_title_search_remap_needs_positive_match(monkeypatch):
+    from academic_mcp.core import fetch
+
+    async def titles(doi):
+        return ["Citation networks in administrative law books from the civil law world (nineteenth century)"]
+
+    monkeypatch.setattr(fetch, "_published_titles", titles)
+    assert not await fetch._same_work("The Lost World of Administrative Law", "10.1/x", strict=True)
+
+    async def none(doi):
+        return []
+
+    monkeypatch.setattr(fetch, "_published_titles", none)
+    assert await fetch._same_work("Anything", "10.1/x") is True
+    assert await fetch._same_work("Anything", "10.1/x", strict=True) is False
+
+
+async def test_core_title_query_strips_punctuation(monkeypatch):
+    monkeypatch.setattr(config, "core_api_key", "k")
+    seen = {}
+
+    class Client:
+        async def get(self, url, headers=None, params=None, timeout=None):
+            seen.update(params)
+            return httpx.Response(200, json={"results": []}, request=httpx.Request("GET", url))
+
+    await core_api.search_core(title="Breaking The Colonial 'Time Loop': Judicial Review?", client=Client())
+    assert seen["q"] == 'title:"Breaking The Colonial Time Loop Judicial Review"'
+
+
+async def test_primo_title_records_parses_sources_and_free_links(monkeypatch):
+    monkeypatch.setattr(config, "primo_domain", "primo.example")
+    monkeypatch.setattr(config, "primo_vid", "INST:VU")
+    monkeypatch.setattr(config, "gost_proxy_url", "")
+    doc = {"pnx": {
+        "addata": {"atitle": ["The Lost World of Administrative Law"], "jtitle": ["TEXAS LAW REVIEW"],
+                   "au": ["Mashaw, Jerry L"],
+                   "volume": ["92"], "spage": ["1137"], "date": ["2014-01-01"]},
+        "display": {"source": ["eScholarship Repository"]},
+        "links": {"linktorsrc": ["$$Uhttps://escholarship.org/content/qt4mp4w888/qt4mp4w888.pdf$$EView$$Hfree_for_read$$Pomit_proxy_true"],
+                  "linktohtml": ["$$Uhttps://www.proquest.com/docview/1$$EHTML$$Gproquest$$H$$Pomit_proxy_false"]}}}
+    seen = {}
+
+    async def fake(client, method, url, params=None, **kw):
+        seen.update(params)
+        return httpx.Response(200, json={"docs": [doc]}, request=httpx.Request(method, url))
+
+    monkeypatch.setattr(apis, "_request_with_retry", fake)
+    recs = await apis.primo_title_records("The Lost World of Administrative Law")
+    assert seen["q"] == "title,exact,The Lost World of Administrative Law" and seen["scope"]
+    r = recs[0]
+    assert (r["journal"], r["volume"], r["spage"], r["year"]) == ("TEXAS LAW REVIEW", "92", "1137", "2014")
+    assert r["authors"] == ["Mashaw, Jerry L"]
+    assert r["free_urls"] == ["https://escholarship.org/content/qt4mp4w888/qt4mp4w888.pdf"]
