@@ -82,6 +82,72 @@ def normalize_title(title: str | None) -> str:
     return norm if len(norm.split()) >= 5 else ""
 
 
+# ---------------------------------------------------------------------------
+# Law-query detection (domain_hint="auto")
+# ---------------------------------------------------------------------------
+#
+# Law mode adds four sources (OpenAlex Law, HeinOnline, CORE law repositories,
+# Primo law journals) and ~15 s. It only adds candidates, never removes any,
+# so a false positive costs time, not results; but it should still fire only
+# on clear signals. "Regulation" or "policy" alone are not law: they are as
+# common in economics, biology and engineering.
+
+_NOT_LEGAL_LAW = re.compile(
+    r"\b(?:power|scaling|zipf'?s?|moore'?s?|benford'?s?|hooke'?s?|ohm'?s?|newton'?s?|kepler'?s?|"
+    r"heaps'?|metcalfe'?s?|amdahl'?s?|goodhart'?s?|parkinson'?s?|murphy'?s?|fitts'?s?|hick'?s?|"
+    r"conservation|gas|rate|natural|physical|empirical|universal|exponential|inverse[- ]square)"
+    r"[- ]laws?\b|\blaws? of (?:large numbers|motion|thermodynamics|physics|nature|diminishing)",
+    re.IGNORECASE,
+)
+_LAW_TERMS = re.compile(
+    r"\b(?:law reviews?|law journals?|jurisprudence|case[- ]law|common law|statut(?:e|es|ory)|"
+    r"legislat(?:ion|ive|ure)|constitution(?:al|ality)?|judicial review|judiciary|tort(?:s|ious)?|"
+    r"litigation|lawyers?|legal|courts?|judges?|judgments?|adjudicat\w*|"
+    r"jurisdiction(?:s|al)?|precedents?|human rights|gdpr|echr|tfeu|cjeu|ecthr|"
+    r"law)\b",
+    re.IGNORECASE,
+)
+_ACT_NAME = re.compile(r"\b[A-Z][A-Za-z]+(?: [A-Z][A-Za-z]+)* Act(?: of)? (?:1[6-9]|20)\d\d\b")
+_CASE_NAME = re.compile(r"\b[A-Z][\w.'&-]*(?: [A-Z][\w.'&-]*)* v\.? (?:[A-Z][\w.'&-]*)")
+
+
+def detect_law_query(*texts: "str | list[str] | None") -> str | None:
+    """Why *texts* look like a legal-research query, or None.
+
+    Returns a short reason ("mentions 'judicial review'", "names a case") for
+    the output to quote back, so a wrong guess is visible and easy to undo.
+    """
+    flat: list[str] = []
+    for t in texts:
+        if isinstance(t, list):
+            flat.extend(str(x) for x in t if x)
+        elif t:
+            flat.append(str(t))
+    for text in flat:
+        act = _ACT_NAME.search(text)
+        if act:
+            return f"names legislation ('{act.group(0)}')"
+        case = _CASE_NAME.search(text)
+        if case:
+            return f"names a case ('{case.group(0)} …')"
+        cleaned = _NOT_LEGAL_LAW.sub(" ", text)
+        term = _LAW_TERMS.search(cleaned)
+        if term:
+            return f"mentions '{term.group(0)}'"
+    return None
+
+
+def resolve_domain(
+    domain_hint: str | None, query: str, semantic_query: "str | list[str] | None" = None,
+) -> tuple[str, str | None]:
+    """(domain, reason): 'auto' becomes 'law' or 'general'; reason is set only when auto chose law."""
+    hint = (domain_hint or "auto").lower()
+    if hint != "auto":
+        return hint, None
+    reason = detect_law_query(query, semantic_query)
+    return ("law", reason) if reason else ("general", None)
+
+
 def short_title_key(hit) -> str:
     """A merge key for 3–4 word titles: title + year + first author's surname.
 
@@ -427,7 +493,7 @@ async def search_papers(
     start_year: int | None = None,
     end_year: int | None = None,
     venue: str | None = None,
-    domain_hint: str = "general",
+    domain_hint: str = "auto",
     include_scite: bool = False,
     semantic: bool | None = None,
     semantic_query: str | list[str] | None = None,
@@ -467,6 +533,14 @@ async def search_papers(
     _t_start = time.perf_counter()
     _timings: dict[str, float] = {}
     _counts: dict[str, int] = {}
+
+    # "auto" switches law mode on for clearly legal queries; the reason is
+    # reported back through diagnostics so the caller can show it.
+    domain_hint, _law_reason = resolve_domain(domain_hint, query, semantic_query)
+    if diagnostics is not None:
+        diagnostics["domain"] = domain_hint
+        if _law_reason:
+            diagnostics["law_auto_reason"] = _law_reason
 
     # Normalise the semantic query into a list of non-empty strings. The
     # lexical query stays a single keyword string; only the local semantic

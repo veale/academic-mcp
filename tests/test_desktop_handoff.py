@@ -59,7 +59,7 @@ async def test_unsaved_work_asks_user_to_save_with_connector(library, monkeypatc
     monkeypatch.setenv("LIBRARY_PROXY_URL", "https://libproxy.example.ac.uk/login?")
     result = await desktop_handoff.handoff(DOI)
     assert result["state"] == "waiting"
-    assert result["links"]["via_library_proxy"].startswith("https://libproxy.example.ac.uk/login?url=https%3A")
+    assert result["links"]["via_library_proxy"].startswith("https://libproxy.example.ac.uk/login?url=https://")
     assert any("Connector" in step for step in result["user_steps"])
     assert "handoff" in result["next"]
 

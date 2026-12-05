@@ -17,7 +17,6 @@ import logging
 import os
 import re
 from pathlib import Path
-from urllib.parse import urlencode
 
 from . import zotero
 from .config import config
@@ -34,7 +33,12 @@ def _links(doi: str, url: str | None) -> dict:
     # An EZproxy-style prefix such as https://libproxy.example.ac.uk/login?
     prefix = os.getenv("LIBRARY_PROXY_URL", "").strip()
     if prefix:
-        links["via_library_proxy"] = prefix + urlencode({"url": article})
+        # EZproxy takes url= literally, as everything to the end of the link;
+        # a percent-encoded value there is not decoded (that is qurl=), so
+        # EZproxy sees no valid address and shows its database menu instead.
+        if not prefix.endswith(("?", "&")):
+            prefix += "&" if "?" in prefix else "?"
+        links["via_library_proxy"] = f"{prefix}url={article}"
     return links
 
 

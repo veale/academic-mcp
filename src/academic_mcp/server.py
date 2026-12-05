@@ -127,6 +127,11 @@ TOOLS = [
         description=(
             "Search for academic papers across Zotero, Semantic Scholar, and OpenAlex. "
             "Returns metadata, abstracts, and retrieval options.\n\n"
+            "LEGAL RESEARCH: law reviews mostly have no DOI and rank poorly in general "
+            "sources. Clearly legal queries (case names, '... Act 2010', 'judicial review', "
+            "'tort', 'law review') switch on law mode automatically; pass domain_hint='law' "
+            "to force it for any legal topic the wording does not give away, or "
+            "domain_hint='general' to turn it off.\n\n"
             "RESULT LAYOUT: By default results come back as TWO parallel lists — "
             "'LOCAL RESULTS' already in your Zotero library, and 'EXTERNAL RESULTS' "
             "with any in-library DOIs removed (deduplicated). This keeps locally-held "
@@ -169,13 +174,11 @@ TOOLS = [
             "navigation step — get_book_chapters(doi=...) drills down from a book to its "
             "chapters, or up from a chapter to its siblings. For book chapters, prefer this "
             "over fetching the book as a single PDF.\n\n"
-            "Use domain_hint='law' when the query involves legal scholarship, law "
-            "review articles, or legal academic research. Most law reviews have no DOI "
-            "and sink in general rankings, so this adds three law-specific searches: "
-            "OpenAlex restricted to its Law subfield, CORE's harvest of law-school "
-            "repositories (Digital Commons, usually with an open PDF), and Primo "
-            "constrained to law journals (HeinOnline, Lexis). Hits without a DOI show "
-            "an OpenAlex id or URL to follow up with.\n\n"
+            "LAW MODE adds four law-specific searches: OpenAlex restricted to its Law "
+            "subfield, HeinOnline's Law Journal Library (through the institutional proxy), "
+            "CORE's harvest of law-school repositories (Digital Commons, usually with an "
+            "open PDF), and Primo constrained to law journals. Hits without a DOI show an "
+            "OpenAlex id or URL to follow up with.\n\n"
             "POLICY & GREY LITERATURE: these sources hold scholarly work only. For "
             "government, parliamentary, IGO (OECD, WHO, World Bank, UN) and think-tank "
             "publications use search_policy, or set include_policy=true here to add a "
@@ -256,17 +259,16 @@ TOOLS = [
                 },
                 "domain_hint": {
                     "type": "string",
-                    "enum": ["general", "law"],
+                    "enum": ["auto", "law", "general"],
                     "description": (
-                        "Domain hint for specialised search strategies. "
-                        "'law' adds law-specific searches: OpenAlex's Law subfield, "
-                        "CORE's law-school repositories, and Primo constrained to law "
-                        "journals (HeinOnline, Lexis, Gale) — use this when searching for "
-                        "law review articles, legal scholarship, or any academic legal "
-                        "research. "
-                        "'general' (default) uses standard sources."
+                        "'auto' (default) switches law mode on when the query is clearly "
+                        "legal (a case name, an Act, 'judicial review', 'tort', 'law review' "
+                        "...) and says so in the output. 'law' forces it: OpenAlex's Law "
+                        "subfield, HeinOnline, CORE's law-school repositories and Primo "
+                        "law journals are added. Use it for legal scholarship whose wording "
+                        "does not look legal. 'general' turns law mode off."
                     ),
-                    "default": "general",
+                    "default": "auto",
                 },
                 "include_scite": {
                     "type": "boolean",
@@ -734,6 +736,16 @@ TOOLS = [
                     ),
                     "default": "auto",
                 },
+                "save_to_zotero": {
+                    "type": "boolean",
+                    "description": (
+                        "HeinOnline article URLs only: after reading, save the article to "
+                        "Zotero as a journal article (journal, volume, issue, pages, Bluebook "
+                        "cite in Extra) with the PDF that was read attached. Skipped when the "
+                        "library already has it or the text failed the identity check."
+                    ),
+                    "default": False,
+                },
             },
         },
     ),
@@ -936,6 +948,19 @@ TOOLS = [
                     "type": "integer",
                     "description": "Which search result to fetch (0-indexed, default 0)",
                     "default": 0,
+                },
+                "domain_hint": {
+                    "type": "string",
+                    "enum": ["auto", "law", "general"],
+                    "description": (
+                        "'auto' (default) switches law mode on when the query is clearly "
+                        "legal (a case name, an Act, 'judicial review', 'tort', 'law review' "
+                        "...) and says so in the output. 'law' forces it: OpenAlex's Law "
+                        "subfield, HeinOnline, CORE's law-school repositories and Primo "
+                        "law journals are added. Use it for legal scholarship whose wording "
+                        "does not look legal. 'general' turns law mode off."
+                    ),
+                    "default": "auto",
                 },
                 "use_proxy": {
                     "type": "boolean",
@@ -2042,13 +2067,23 @@ async def _collect_search_results(
         start_year=args.get("start_year"),
         end_year=args.get("end_year"),
         venue=args.get("venue"),
-        domain_hint=args.get("domain_hint", "general"),
+        domain_hint=args.get("domain_hint", "auto"),
         include_scite=bool(args.get("include_scite", False)),
         semantic=args.get("semantic"),
         semantic_query=args.get("semantic_query"),
         exclude_local=bool(args.get("exclude_local", False)),
         diagnostics=diagnostics,
     )
+
+
+def _law_mode_note(diag: dict) -> str:
+    """One line saying law mode switched itself on, and why."""
+    reason = diag.get("law_auto_reason")
+    if not reason:
+        return ""
+    return (f"Law mode on automatically (the query {reason}): HeinOnline, CORE law "
+            "repositories, OpenAlex Law and Primo law journals were searched too. "
+            "Pass domain_hint='general' to turn it off.\n")
 
 
 def _format_diagnostics(diag: dict) -> str:
@@ -2261,12 +2296,12 @@ async def _handle_search(args: dict) -> list[TextContent]:
 
     # ── Format output as RAG-friendly text ────────────────────────
     if not results:
-        text = f"No papers found for '{query}'." + policy_text
+        text = f"No papers found for '{query}'.\n" + _law_mode_note(diag) + policy_text
         if want_diagnostics:
             text += "\n" + _format_diagnostics(diag)
         return [TextContent(type="text", text=text)]
 
-    text = f"Found {len(results)} papers for '{query}':\n"
+    text = f"Found {len(results)} papers for '{query}':\n" + _law_mode_note(diag)
 
     # Enrichment status block — shown when caller requested scite or semantic.
     if include_scite or use_semantic:
@@ -3189,7 +3224,47 @@ async def _handle_fetch_pdf(args: dict) -> list[TextContent]:
         pages=args.get("pages"),
         source=args.get("source", "auto"),
     )
-    return _format_fetched_for_mcp(article)
+    out = _format_fetched_for_mcp(article)
+    note = await _heinonline_save_note(article, bool(args.get("save_to_zotero", False)))
+    if note and out:
+        out[-1] = TextContent(type="text", text=out[-1].text + "\n\n" + note)
+    return out
+
+
+async def _heinonline_save_note(article, save: bool) -> str:
+    """Save a HeinOnline read to Zotero on request, or say how to."""
+    from . import text_cache
+    from .core import zotero_save
+
+    if getattr(article, "error", None) or getattr(article, "failure_hints", None):
+        return ""
+    meta = getattr(article, "metadata", None) or {}
+    cached = None
+    if not isinstance(meta.get("heinonline"), dict):
+        try:
+            cached = text_cache.get_cached(article.doi)
+        except Exception:
+            cached = None
+        meta = (cached.metadata or {}) if cached is not None else {}
+    record = meta.get("heinonline")
+    if not isinstance(record, dict) or not record.get("title"):
+        return "Zotero: save_to_zotero applies only to HeinOnline article URLs." if save else ""
+    source = (getattr(article, "source", "") or "").lower()
+    if source.startswith(("zotero", "sqlite")):
+        return ""
+    if not save:
+        if str(getattr(getattr(article, "mode", ""), "value", getattr(article, "mode", ""))) not in ("sections", "full"):
+            return ""
+        cite = f" ({record['cite']})" if record.get("cite") else ""
+        return (f"HeinOnline article{cite}. To keep it, call fetch_fulltext again with the same url "
+                "and save_to_zotero=true: it is saved as a journal article with this PDF attached.")
+    if cached is None:
+        cached = text_cache.get_cached(article.doi)
+    try:
+        return await zotero_save.save_heinonline_article(cached)
+    except Exception as exc:
+        logger.warning("Saving HeinOnline article to Zotero failed: %s", exc)
+        return f"Zotero: not saved — {exc}"
 
 async def _handle_fetch_document(args: dict) -> list[TextContent] | CallToolResult:
     from .core import documents
@@ -3540,6 +3615,7 @@ async def _handle_search_and_read(args: dict) -> list[TextContent]:
     query = args["query"]
     result_index = args.get("result_index", 0)
     use_proxy = args.get("use_proxy", False)
+    diag: dict = {}
 
     # Use the unified parallel pipeline so semantic Zotero, S2, OpenAlex,
     # and Primo all contribute candidates — not just S2.
@@ -3553,9 +3629,11 @@ async def _handle_search_and_read(args: dict) -> list[TextContent]:
             query=query,
             limit=5,
             source="all",
+            domain_hint=args.get("domain_hint", "auto"),
             semantic=args.get("semantic"),
             semantic_query=args.get("semantic_query"),
             exclude_local=bool(args.get("exclude_local", False)),
+            diagnostics=diag,
         )
     except Exception as e:
         return [TextContent(type="text", text=f"Search failed: {e}")]
@@ -3574,7 +3652,8 @@ async def _handle_search_and_read(args: dict) -> list[TextContent]:
     title = paper.title or "Untitled"
     sources = ", ".join(paper.found_in) or "?"
 
-    text = f"Selected paper [{result_index}]: {title}\n"
+    text = _law_mode_note(diag)
+    text += f"Selected paper [{result_index}]: {title}\n"
     text += f"Sources: {sources}\n"
     text += f"DOI: {doi}\n\n"
 

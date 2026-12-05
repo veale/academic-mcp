@@ -169,3 +169,68 @@ async def save_items(items: list[dict]) -> SaveResult:
         skipped=sum(1 for i in saved_items if i.status == "skipped"),
         failed=sum(1 for i in saved_items if i.status == "failed"),
     )
+
+
+# ---------------------------------------------------------------------------
+# HeinOnline articles read through fetch_fulltext
+# ---------------------------------------------------------------------------
+
+async def save_heinonline_article(cached) -> str:
+    """Save a HeinOnline article that was read, with its PDF attached.
+
+    The item is a journalArticle built from HeinOnline's own record (title,
+    authors, journal, volume, issue, pages, Bluebook cite in Extra). The PDF
+    attached is the one that was read: CORE's born-digital copy when one was
+    found, otherwise HeinOnline's scan. Nothing is written unless the text
+    passed the identity check, and nothing is added when the library already
+    holds the article (matched by its HeinOnline URL or by title, author and
+    year).
+    """
+    from datetime import UTC, datetime
+    from pathlib import Path
+
+    from .. import zotero, zotero_import, zotero_sqlite
+    from ..heinonline import HeinHit
+
+    meta = (cached.metadata or {}) if cached is not None else {}
+    record = meta.get("heinonline")
+    if not isinstance(record, dict) or not record.get("title"):
+        return ("Zotero: not saved — save_to_zotero works for HeinOnline articles read by URL; "
+                "use zotero_save_items for other works.")
+    verdict = meta.get("identity") or {}
+    if verdict.get("status") != "pass":
+        return ("Zotero: not saved — the text was not confirmed to be this article "
+                f"(identity {verdict.get('status') or 'unchecked'}).")
+    if not (zotero.zot_config.web_api_available or zotero.zot_config.local_enabled):
+        return "Zotero: not saved — no writable Zotero API is configured."
+
+    hit = HeinHit(**{k: v for k, v in record.items() if k in HeinHit.__dataclass_fields__})
+    try:
+        if hit.page_url:
+            existing, _ = await zotero_sqlite.resolve_reference(hit.page_url)
+            if existing is not None:
+                return f"Zotero: already in the library as item {existing.key} ('{existing.title}'); nothing added."
+        surname = (hit.surnames() or [""])[0]
+        matches = await zotero_sqlite.find_by_title(" ".join(x for x in (hit.title, surname, hit.year) if x))
+        if matches:
+            item = matches[0][0]
+            return f"Zotero: already in the library as item {item.key} ('{item.title}'); nothing added."
+    except Exception as exc:
+        logger.debug("Library lookup before saving %s failed: %s", hit.title, exc)
+
+    item = hit.zotero_item()
+    item["accessDate"] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    item["tags"] = [{"tag": "fetched-document"}]
+    key, error, _ = await zotero_import._create_zotero_item(item)
+    if not key:
+        return f"Zotero: not saved — {zotero_import._friendly_import_error(error or 'unknown error')}"
+    zotero.invalidate_doi_index()
+
+    pdf = Path(cached.pdf_path) if cached.pdf_path else None
+    if pdf is None or not pdf.exists():
+        return f"Zotero: saved as journal article {key}; no PDF was on hand to attach."
+    source = "CORE's copy" if (cached.source or "").startswith("core") else "HeinOnline's scan"
+    if await zotero_import._attach_pdf_to_item(key, pdf, zotero_import._generate_pdf_filename({**item, "date": hit.year})):
+        return f"Zotero: saved as journal article {key} with the PDF attached ({source})."
+    return (f"Zotero: saved as journal article {key}, but attaching the PDF failed "
+            f"({zotero_import._last_attachment_error or 'unknown error'}).")

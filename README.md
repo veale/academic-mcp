@@ -10,7 +10,7 @@ An MCP server that searches academic papers, fetches full text, and returns cont
 │                                                                  │
 │  Tools:                                                          │
 │  ├── search_papers       (Zotero + S2 + OpenAlex + Primo)        │
-│  │     domain_hint: general | law  (law → Primo law review search)│
+│  │     domain_hint: auto | law | general  (law → law sources)   │
 │  │     include_scite: true  (Scite tallies + retraction signals)   │
 │  │     semantic: true       (blend semantic Zotero hits)            │
 │  ├── search_zotero       (search your Zotero library)            │
@@ -857,12 +857,23 @@ Law review articles are detected automatically from their venue name using a lay
 
 A convenience wrapper `_looks_like_law_review_by_venue(venue_string)` is also available.
 
-### Search: `domain_hint="law"`
+### Search: law mode (`domain_hint`)
 
 Most law reviews have no DOI, so they sink in general rankings and can't be
-followed through the citation tools by DOI. `search_papers(domain_hint="law")`
-adds four law-specific sources to the usual ones. They run only for law
-searches, because elsewhere they aren't relevant and HeinOnline is slow.
+followed through the citation tools by DOI. Law mode adds four law-specific
+sources to the usual ones. They run only for law searches, because elsewhere
+they aren't relevant and HeinOnline is slow.
+
+`domain_hint` (on `search_papers` and `search_and_read`) defaults to `"auto"`:
+law mode switches on when the query is clearly legal, and the output says so
+and why. The signals are deliberately narrow: a case name (`Bridges v South
+Wales Police`), an Act with its year (`Equality Act 2010`), or a legal term
+such as *judicial review*, *tort*, *statute*, *case law*, *law review*,
+*court*, *legal*, *GDPR* or *law* itself (but not *power law*, *scaling laws*,
+*Moore's law* and the like). "Regulation" and "policy" on their own do not
+count. Law mode only adds candidates, so a wrong guess costs time, not
+results. `domain_hint="law"` forces it for a legal topic the wording doesn't
+give away; `"general"` turns it off.
 
 | Source | What it adds | Typical time |
 |---|---|---|
@@ -892,10 +903,25 @@ In testing, a 20-result search took ~7 s and a 68-page PDF ~2 s. The earlier
 headless-browser flow never completed: it didn't send the Scrapling token, and
 a browser navigation that turns into a download hangs.
 
-- **Reading:** `fetch_fulltext(url="<HeinOnline article URL>")` downloads that
-  article's PDF. When a DOI fetch for a law-review venue fails, the article is
-  looked up on HeinOnline by title and downloaded only if the title matches
-  closely.
+- **Reading:** `fetch_fulltext(url="<HeinOnline article URL>")` first reads the
+  article's record from its HeinOnline page. Article pages carry no COinS, so
+  it comes from the volume's table of contents (title, authors, first page)
+  and the article summary header when there is one (journal, volume, issue,
+  page range, Bluebook cite). The PDF is identity-checked against that title
+  and author, and the record is kept with the cached text. HeinOnline PDFs
+  are page scans, so CORE is searched for the same title first: a law-school
+  repository usually holds the author's born-digital file, which reads
+  better. It is used only if it passes the identity check; otherwise the
+  HeinOnline scan is downloaded. When a DOI fetch for a law-review venue
+  fails, the article is looked up on HeinOnline by title and downloaded only
+  if the title matches closely.
+- **Saving:** `fetch_fulltext(url=..., save_to_zotero=true)` saves a HeinOnline
+  article as a Zotero `journalArticle` (journal, abbreviation, volume, issue,
+  pages, date, HeinOnline URL, `Citation: <Bluebook cite>` in Extra) with the
+  PDF that was read attached. Nothing is written if the text failed the
+  identity check, or if the library already holds the article (matched by its
+  HeinOnline URL, or by title, first author and year). Auto-import never
+  applies to these, because it needs a DOI.
 - **Limits:** one search page per law search and one PDF per article read,
   which is what a reader would do by hand. HeinOnline's licence forbids
   systematic downloading, so nothing crawls or batches.
@@ -1037,7 +1063,9 @@ The server never writes to the library here. If the item already exists without
 a PDF, the steps tell the user to attach the PDF to it instead of using
 Connector, which would create a duplicate. Set `LIBRARY_PROXY_URL` to an
 EZproxy-style prefix (for example `https://libproxy.example.ac.uk/login?`) to
-include a link through the library proxy.
+include a link through the library proxy. The article address follows `url=`
+unencoded, as EZproxy expects; a percent-encoded address there is not decoded,
+and EZproxy sends the reader to its database menu instead.
 
 An assistant whose browser runs in the user's own profile (Claude in Chrome,
 ChatGPT Atlas in logged-in agent mode) may open the link for them, but
@@ -1072,7 +1100,7 @@ search_papers(query="...", source="primo")
 
 ### Law review search (`domain_hint="law"`)
 
-Pass `domain_hint="law"` to trigger a dedicated Primo search constrained to law reviews and legal journals. This runs **in addition to** the normal Primo search and targets HeinOnline, Lexis, and Gale-indexed content that is not covered by Semantic Scholar or OpenAlex.
+Law mode (automatic for clearly legal queries, or `domain_hint="law"`) triggers a dedicated Primo search constrained to law reviews and legal journals. This runs **in addition to** the normal Primo search and targets HeinOnline, Lexis, and Gale-indexed content that is not covered by Semantic Scholar or OpenAlex.
 
 The law review search runs two Primo queries — `addtitle,contains,law` and `addtitle,contains,legal` — deduplicates results by DOI, and merges them with the main result list. Law review results are annotated in the output:
 
@@ -1080,7 +1108,7 @@ The law review search runs two Primo queries — `addtitle,contains,law` and `ad
 Venue: Harvard Law Review  [law review — via Primo/HeinOnline]
 ```
 
-Use `domain_hint="law"` any time the query involves legal scholarship, law review articles, or academic legal research. The LLM is guided to set this automatically based on the query content.
+Legal-sounding queries switch law mode on by themselves (see "Search: law mode" above); pass `domain_hint="law"` for legal scholarship whose wording does not give it away.
 
 ```python
 search_papers(query="administrative law algorithmic decision-making", domain_hint="law")

@@ -10,6 +10,7 @@ Auth: Authorization: Bearer {CORE_API_KEY}
 """
 
 import logging
+import re
 from pathlib import Path
 
 import httpx
@@ -47,7 +48,10 @@ async def search_core(
     if doi:
         q = f"doi:{doi}"
     elif title:
-        q = f'title:"{title}" AND _exists_:fullText'
+        # CORE rejects field-existence filters (`_exists_:fullText` gives
+        # HTTP 500 since late 2026), so records without a file are dropped
+        # below instead.
+        q = 'title:"{}"'.format(title.replace('"', " "))
     else:
         return []
 
@@ -58,13 +62,13 @@ async def search_core(
 
     try:
         resp = await client.get(
-            f"{CORE_BASE}/search/works",
+            f"{CORE_BASE}/search/works/",
             headers=_core_headers(),
-            params={"q": q, "limit": 3},
+            params={"q": q, "limit": 3 if doi else 8},
             timeout=15,
         )
         if resp.status_code != 200:
-            logger.debug("CORE search returned %s for q=%r", resp.status_code, q)
+            logger.warning("CORE search returned %s for q=%r", resp.status_code, q)
             return []
 
         results = []
@@ -77,6 +81,11 @@ async def search_core(
                 "source_fulltext_urls": item.get("sourceFulltextUrls") or [],
                 "has_fulltext": bool(item.get("fullText")),
             })
+        if title and not doi:
+            # Only records with a file are useful here, best-documented first.
+            results = [r for r in results if r["download_url"] or r["source_fulltext_urls"]]
+            results.sort(key=lambda r: (not r["has_fulltext"], not r["download_url"]))
+            results = results[:3]
         return results
     except Exception as e:
         logger.debug("CORE search failed: %s", e)
@@ -86,22 +95,38 @@ async def search_core(
             await client.aclose()
 
 
+def _output_id(download_url: str | None) -> str | None:
+    """The CORE output id in a core.ac.uk download link, if it is one."""
+    m = re.search(r"core\.ac\.uk/(?:download/(?:pdf/)?|outputs/)(\d+)", download_url or "")
+    return m.group(1) if m else None
+
+
 async def download_from_core(
     core_id: int,
     download_url: str | None,
     client: httpx.AsyncClient,
 ) -> Path | None:
-    """Download a PDF from CORE via their /outputs/{id}/download endpoint.
+    """Download a work's PDF from CORE.
 
-    Tries the CORE API download endpoint first (authenticated, direct bytes).
-    Falls back to the item's downloadUrl if the API endpoint fails.
+    *core_id* is the id ``/search/works`` returns: a WORK id. The download
+    endpoint ``/outputs/{id}/download`` takes an OUTPUT id, a different
+    number space, so a work id there fetches some unrelated paper (work
+    357466643 "How Qualified Immunity Fails" served output 357466643, a
+    medical article) or a 403. The output id is taken from the work's
+    ``downloadUrl`` (``core.ac.uk/download/<output id>.pdf``) instead; the
+    work id is never used for a download.
     """
     if not config.core_api_key:
         return None
 
-    # Try the authenticated CORE API download endpoint
-    api_url = f"{CORE_BASE}/outputs/{core_id}/download"
+    output_id = _output_id(download_url)
+    if output_id is None:
+        api_url = ""
+    else:
+        api_url = f"{CORE_BASE}/outputs/{output_id}/download"
     try:
+        if not api_url:
+            raise LookupError("no output id")
         resp = await client.get(
             api_url,
             headers=_core_headers(),
@@ -114,7 +139,7 @@ async def download_from_core(
                 logger.info("Downloaded PDF from CORE: %s", api_url)
                 return path
     except Exception as e:
-        logger.debug("CORE API download failed for id=%s: %s", core_id, e)
+        logger.debug("CORE API download failed for work %s: %s", core_id, e)
 
     # Fall back to the item's own downloadUrl (may point to a repository page)
     if download_url and download_url != api_url:
@@ -128,6 +153,28 @@ async def download_from_core(
         except Exception as e:
             logger.debug("CORE downloadUrl fetch failed for %s: %s", download_url, e)
 
+    # Since late 2026 core.ac.uk/download answers plain HTTP with a Cloudflare
+    # challenge. The stealth browser passes it and lands on a short-lived
+    # signed storage link (pdf.core.ac.uk/corefilesystem/...?sig=...), which
+    # then downloads over plain HTTP.
+    if output_id and config.use_stealth_browser:
+        from . import pdf_fetcher
+        core_link = f"https://core.ac.uk/download/{output_id}.pdf"
+        try:
+            pdf_path, _html, final_url = await pdf_fetcher.fetch_with_scrapling(core_link)
+            if pdf_path:
+                logger.info("Downloaded PDF from CORE via stealth browser: %s", core_link)
+                return pdf_path
+            if final_url and final_url.startswith("https://pdf.core.ac.uk/"):
+                resp = await client.get(final_url, timeout=60, follow_redirects=True)
+                if resp.status_code == 200 and _is_pdf_header(resp.content[:5] if resp.content else b""):
+                    path = _save_bytes_to_cache(core_link, resp.content)
+                    if path:
+                        logger.info("Downloaded PDF from CORE's signed link for %s", core_link)
+                        return path
+        except Exception as e:
+            logger.info("CORE stealth-browser download failed for %s: %s", core_link, e)
+    logger.info("CORE: no PDF for work %s (%s)", core_id, download_url or "no downloadUrl")
     return None
 
 

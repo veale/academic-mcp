@@ -1057,6 +1057,77 @@ async def _cache_pdf_and_return(
 
 
 # ---------------------------------------------------------------------------
+# HeinOnline article URLs
+# ---------------------------------------------------------------------------
+
+async def _core_copy(
+    title: str, doi: str, mode: str, section_name, range_start, range_end,
+) -> FetchedArticle | None:
+    """A born-digital copy of *title* on CORE, if one passes the identity gate."""
+    if not config.core_api_key or not title:
+        return None
+    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+        hits = await core_api.search_core(title=title, client=client)
+        tried: set[str] = set()
+        for hit in hits[:3]:
+            # Duplicate CORE records often share one file.
+            if not hit.get("core_id") or hit.get("download_url") in tried or len(tried) >= 2:
+                continue
+            tried.add(hit.get("download_url"))
+            path = await core_api.download_from_core(hit["core_id"], hit.get("download_url"), client)
+            if path:
+                result = await _cache_pdf_and_return(
+                    path, doi, "core.ac.uk", None, mode, section_name, range_start, range_end,
+                )
+                if result is not None:
+                    return result
+    return None
+
+
+async def _hein_url_tier(
+    url: str, doi: str, pages_str, mode: str, section_name, range_start, range_end,
+) -> "tuple[FetchedArticle | None, Path | None]":
+    """Read a HeinOnline article: its metadata first, then the best PDF.
+
+    The article page gives title, authors, journal and cite. Those become the
+    expected record, so the PDF is identity-checked against them, and they
+    are kept in the cache entry for citing and saving to Zotero. HeinOnline
+    PDFs are page scans; when CORE holds the same article (usually the
+    author's own born-digital file from a law-school repository) that copy is
+    used instead. Returns (result, heinonline_pdf_path): the path is set only
+    when the HeinOnline PDF was downloaded and is still to be cached.
+    """
+    from .. import heinonline as _hein
+
+    meta = None
+    try:
+        meta = await _hein.fetch_article_metadata(url)
+    except Exception as exc:
+        logger.warning("URL tier: HeinOnline metadata failed for %s: %s", url, exc)
+    if meta is not None:
+        _set_expected({"title": meta.title, "authors": meta.surnames(),
+                       "year": meta.year, "venue": meta.journal})
+        _current_ctx().expected["heinonline"] = meta.as_dict()
+        if not pages_str:
+            try:
+                result = await _core_copy(meta.title, doi, mode, section_name, range_start, range_end)
+                if result is not None:
+                    logger.info("HeinOnline %s: using CORE's copy instead of the scan", url)
+                    return result, None
+            except Exception as exc:
+                logger.info("URL tier: CORE lookup for HeinOnline article failed: %s", exc)
+    try:
+        if meta is not None and meta.div:
+            path = await _hein.fetch_pdf(meta.handle, meta.div, meta.page_id or meta.start_page)
+        else:
+            path = await _hein.fetch_pdf_for_url(url)
+    except Exception as exc:
+        logger.warning("URL tier: HeinOnline fetch failed for %s: %s", url, exc)
+        path = None
+    return None, path
+
+
+# ---------------------------------------------------------------------------
 # Short DOI resolution
 # ---------------------------------------------------------------------------
 
@@ -1472,23 +1543,23 @@ async def _fetch_article(
                         # institutional proxy; the PDF sits behind two redirect
                         # pages that heinonline.py follows.
                         from .. import heinonline as _hein
-                        if _hein.is_hein_url(url) and _hein.available():
-                            try:
-                                _url_pdf_path = await _hein.fetch_pdf_for_url(url)
-                            except Exception as _he:
-                                logger.warning("URL tier: HeinOnline fetch failed for %s: %s", url, _he)
+                        _hein_handled = _hein.is_hein_url(url) and _hein.available()
+                        if _hein_handled:
+                            result, _url_pdf_path = await _hein_url_tier(
+                                url, doi, pages_str, mode, section_name, range_start, range_end,
+                            )
                             if _url_pdf_path:
                                 _url_pdf_source = "heinonline"
 
                         # Fast path: URL ends in .pdf — try direct download first.
-                        if not _url_pdf_path and _url_path_lower.endswith(".pdf"):
+                        if not _hein_handled and not _url_pdf_path and _url_path_lower.endswith(".pdf"):
                             try:
                                 _url_pdf_path = await pdf_fetcher.fetch_direct(url)
                             except Exception as _ue:
                                 logger.info("URL tier: direct PDF fetch failed for %s: %s", url, _ue)
 
                         # Content-Type probe: some URLs serve PDFs without .pdf extension.
-                        if not _url_pdf_path and not _url_path_lower.endswith(".pdf"):
+                        if not _hein_handled and not _url_pdf_path and not _url_path_lower.endswith(".pdf"):
                             try:
                                 async with httpx.AsyncClient(follow_redirects=True, timeout=15.0) as _hc:
                                     _head = await _hc.head(url)
@@ -1498,17 +1569,17 @@ async def _fetch_article(
                             except Exception as _ue2:
                                 logger.debug("URL tier: HEAD probe failed for %s: %s", url, _ue2)
 
-                        if not _url_pdf_path and use_proxy:
+                        if not _hein_handled and not _url_pdf_path and use_proxy:
                             _url_pdf_path = await pdf_fetcher.fetch_proxied(url)
 
-                        if _url_pdf_path:
+                        if result is None and _url_pdf_path:
                             result = await _cache_pdf_and_return(
                                 _url_pdf_path, doi, _url_pdf_source,
                                 pages_str, mode, section_name, range_start, range_end,
                             )
 
                         # Landing-page path: stealth browser + trafilatura pipeline.
-                        if result is None and config.use_stealth_browser:
+                        if result is None and not _hein_handled and config.use_stealth_browser:
                             try:
                                 _lp = await _extract_from_landing_page(url, use_proxy)
                                 if _lp:

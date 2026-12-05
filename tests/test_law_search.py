@@ -275,3 +275,93 @@ def test_same_work_rules():
     assert _same_work(h(2011, ["Sandra Fredman"]), h(2012, []))           # online-first year
     assert not _same_work(h(2011, ["Sandra Fredman"]), h(2011, ["Sales, Justice"]))
     assert not _same_work(h(2011, []), h(2015, []))
+
+
+async def test_auto_hint_runs_law_sources_for_legal_query(stub_sources, monkeypatch):
+    called = []
+
+    async def oa(query, limit=10, subfield=None, **kw):
+        called.append(subfield)
+        return {"results": []}
+
+    async def core_law(*a, **kw):
+        called.append("core_law")
+        return []
+
+    monkeypatch.setattr(apis, "openalex_search", oa)
+    monkeypatch.setattr(core_api, "search_core_law", core_law)
+    diag: dict = {}
+    await core_search.search_papers("judicial review of automated decisions", diagnostics=diag)
+    assert "core_law" in called and apis.OPENALEX_LAW_SUBFIELD in called
+    assert diag["domain"] == "law" and "judicial review" in diag["law_auto_reason"]
+
+    called.clear()
+    await core_search.search_papers("judicial review of automated decisions", domain_hint="general")
+    assert called == [None]
+
+
+async def test_core_title_search_has_no_exists_filter(monkeypatch):
+    """CORE answers HTTP 500 to `_exists_:fullText`; records without files are dropped locally."""
+    monkeypatch.setattr(config, "core_api_key", "k")
+    seen = {}
+
+    class Client:
+        async def get(self, url, headers=None, params=None, timeout=None):
+            seen.update(url=url, **params)
+            return httpx.Response(200, json={"results": [
+                {"id": 1, "title": "How Qualified Immunity Fails", "downloadUrl": None, "fullText": None},
+                {"id": 2, "title": "How Qualified Immunity Fails", "downloadUrl": "https://core.ac.uk/download/2.pdf",
+                 "fullText": "text"},
+            ]}, request=httpx.Request("GET", url))
+
+    hits = await core_api.search_core(title='How "Qualified" Immunity Fails', client=Client())
+    assert "_exists_" not in seen["q"] and seen["q"].startswith('title:"How  Qualified  Immunity Fails"')
+    assert seen["url"].endswith("/search/works/")
+    assert [h["core_id"] for h in hits] == [2]
+
+
+async def test_core_download_uses_output_id_not_work_id(monkeypatch, tmp_path):
+    """/search/works ids are work ids; /outputs/{id}/download needs the output id from downloadUrl."""
+    monkeypatch.setattr(config, "core_api_key", "k")
+    monkeypatch.setattr(core_api, "_save_bytes_to_cache", lambda key, data: tmp_path / "x.pdf")
+    urls = []
+
+    class Client:
+        async def get(self, url, **kw):
+            urls.append(url)
+            return httpx.Response(200, content=b"%PDF-1.4", request=httpx.Request("GET", url))
+
+    assert core_api._output_id("https://core.ac.uk/download/484254864.pdf") == "484254864"
+    assert core_api._output_id("https://core.ac.uk/download/pdf/12345.pdf") == "12345"
+    assert core_api._output_id("https://repository.example.edu/paper.pdf") is None
+
+    await core_api.download_from_core(357466643, "https://core.ac.uk/download/484254864.pdf", Client())
+    assert urls == [f"{core_api.CORE_BASE}/outputs/484254864/download"]
+
+    urls.clear()
+    await core_api.download_from_core(357466643, "https://repository.example.edu/paper.pdf", Client())
+    assert urls == ["https://repository.example.edu/paper.pdf"]
+    assert not any("357466643" in u for u in urls)
+
+
+async def test_core_download_passes_cloudflare_with_stealth_browser(monkeypatch, tmp_path):
+    from academic_mcp import pdf_fetcher
+
+    monkeypatch.setattr(config, "core_api_key", "k")
+    monkeypatch.setattr(config, "use_stealth_browser", True)
+    monkeypatch.setattr(core_api, "_save_bytes_to_cache", lambda key, data: tmp_path / "x.pdf")
+    signed = "https://pdf.core.ac.uk/corefilesystem/pdf/183/484254864.pdf?sig=abc"
+
+    async def browser(url, use_proxy=False):
+        assert url == "https://core.ac.uk/download/484254864.pdf"
+        return None, "<html>viewer</html>", signed
+
+    class Client:
+        async def get(self, url, **kw):
+            if url == signed:
+                return httpx.Response(200, content=b"%PDF-1.4", request=httpx.Request("GET", url))
+            return httpx.Response(403, text="Just a moment", request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(pdf_fetcher, "fetch_with_scrapling", browser)
+    path = await core_api.download_from_core(1, "https://core.ac.uk/download/484254864.pdf", Client())
+    assert path == tmp_path / "x.pdf"
