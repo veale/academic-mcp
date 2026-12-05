@@ -127,6 +127,8 @@ def check_identity(
     pdf_title: str = "",
     page_title: str = "",
     html: bool = False,
+    expected_doi: str = "",
+    page_doi: str = "",
 ) -> IdentityCheck:
     """Decide whether *text* is the work titled *expected_title*.
 
@@ -140,6 +142,21 @@ def check_identity(
     """
     expected_title = (expected_title or "").strip()
     found = (page_title or "").strip()[:200] or guess_found_title(text, pdf_title)
+    # A document's own DOI outranks title matches: book reviews often share
+    # the reviewed book's title. Ignore reference-list DOI links.
+    if expected_doi:
+        def normalise(value):
+            return re.sub(r"^https?://(?:dx\.)?doi\.org/", "", value.strip(), flags=re.I).lower().rstrip(".,;)")
+
+        declared = [page_doi] if page_doi else []
+        for line in (text or "")[:12000].splitlines():
+            if re.fullmatch(r"\s*(?:\d+[. ]+)?(?:references|bibliography|works cited)\s*", line, re.I):
+                break
+            if re.search(r"published online by|^\s*(?:https?://(?:dx\.)?doi\.org/|doi\s*:)", line, re.I):
+                declared.extend(re.findall(r"10\.\d{4,9}/[^\s<>\"]+", line, re.I))
+        identifiers = {normalise(value) for value in declared if value}
+        if len(identifiers) == 1 and normalise(expected_doi) not in identifiers:
+            return IdentityCheck(MISMATCH, f"document declares a different DOI: {next(iter(identifiers))}", expected_title, found)
     title_tokens = _tokens(_fold(expected_title))
     if len(title_tokens) < 2:
         return IdentityCheck(NOT_CHECKABLE, "no distinctive expected title", expected_title, found)

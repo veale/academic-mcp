@@ -134,7 +134,18 @@ async def status(job_id=None):
             return result
         rows = await (await conn.execute("SELECT * FROM jobs ORDER BY created DESC LIMIT 30")).fetchall()
         workers = await (await conn.execute("SELECT id,seen FROM workers")).fetchall()
+        # A paused job may be older than the visible page. Always expose the
+        # global blocker; a polling worker heartbeat does not mean progress.
+        blockers = await (await conn.execute(
+            "SELECT * FROM jobs WHERE state IN ('claimed','needs_login','needs_review') ORDER BY created"
+        )).fetchall()
+        counts = await (await conn.execute("SELECT state,count(*) FROM jobs GROUP BY state")).fetchall()
         return {"enabled": enabled(), "jobs": [public(row) for row in rows],
+                "counts": {r[0]: r[1] for r in counts},
+                "blocked_by": [public(row) for row in blockers],
+                "message": ("Acquisition waits for the active job. For needs_login or needs_review, "
+                            "complete the action on its desktop, or cancel that job to release the queue.")
+                           if blockers else "No active job blocks the queue.",
                 "workers": [{"id": r[0], "last_seen": r[1], "online": time.time() - r[1] < 60} for r in workers]}
     finally:
         await conn.close()
@@ -166,9 +177,9 @@ async def claim(worker):
         await conn.execute("INSERT OR REPLACE INTO workers VALUES(?,?)", (worker, now))
         # One browser job at a time, including human-paused jobs. Expired active
         # work is recoverable after a crash; paused jobs require explicit resume.
+        await conn.execute("UPDATE jobs SET state='queued',worker=NULL,lease=NULL WHERE state='claimed' AND expires<?", (now,))
         row = await (await conn.execute("SELECT * FROM jobs WHERE worker=? AND state IN ('claimed','needs_login','needs_review') ORDER BY created LIMIT 1", (worker,))).fetchone()
         if not row:
-            await conn.execute("UPDATE jobs SET state='queued',worker=NULL,lease=NULL WHERE state='claimed' AND expires<?", (now,))
             blocked = await (await conn.execute("SELECT 1 FROM jobs WHERE state IN ('claimed','needs_login','needs_review') LIMIT 1")).fetchone()
             if not blocked:
                 row = await (await conn.execute("SELECT * FROM jobs WHERE state='queued' AND retry_at<=? ORDER BY created LIMIT 1", (now,))).fetchone()

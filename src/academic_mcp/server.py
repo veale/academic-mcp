@@ -1272,11 +1272,11 @@ TOOLS = [
             "Save papers to your Zotero library (metadata only, no PDF).\n\n"
             "Closes the loop from discovery to library: run search_papers or "
             "discover_related, then save the external hits worth keeping. A DOI "
-            "alone is enough — bibliographic metadata is pulled from Crossref "
+            "alone is enough — bibliographic metadata is pulled from Crossref or DataCite "
             "and the correct Zotero item type is inferred.\n\n"
             "Papers already in the library are SKIPPED, not duplicated. "
-            "Requires Zotero desktop to be running with local API write access "
-            "enabled."
+            "Requires a configured Zotero Web API key with write access or a "
+            "writable local API."
         ),
         inputSchema={
             "type": "object",

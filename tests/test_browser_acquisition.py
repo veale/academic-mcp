@@ -166,3 +166,30 @@ async def test_remote_resume_and_retry_are_bounded():
         if state["state"] == "failed":
             break
     assert state["state"] == "failed"
+
+
+async def test_status_exposes_paused_blocker_outside_recent_page():
+    first = await job()
+    claimed = await acquisition.claim("imac")
+    await acquisition.report(first["id"], claimed["lease"], "needs_login", "Institutional sign-in required")
+    for index in range(31):
+        await acquisition.request_acquisition(f"10.1234/queued-{index}")
+    snapshot = await acquisition.status()
+    assert first["id"] not in {j["id"] for j in snapshot["jobs"]}
+    assert snapshot["blocked_by"][0]["id"] == first["id"]
+    assert snapshot["blocked_by"][0]["message"] == "Institutional sign-in required"
+    assert "lease" not in snapshot["blocked_by"][0]
+    assert snapshot["counts"]["queued"] == 31
+    assert "cancel" in snapshot["message"]
+
+
+async def test_same_worker_reconnect_gets_fresh_lease_after_expiry():
+    first = await job()
+    original = await acquisition.claim("imac")
+    conn = await acquisition.db()
+    await conn.execute("UPDATE jobs SET expires=0 WHERE id=?", (first["id"],))
+    await conn.commit()
+    await conn.close()
+    replacement = await acquisition.claim("imac")
+    assert replacement["lease"] != original["lease"]
+    assert replacement["attempts"] == 2

@@ -1434,7 +1434,7 @@ def ocr_available() -> bool:
 
 
 def ocr_text(source: Path | bytes, max_pages: int = 80, dpi: int = 200,
-             language: str = "eng") -> dict:
+             language: str = "eng", start_page: int = 1, end_page: int | None = None) -> dict:
     """Recognise the text of every page (up to *max_pages*) with Tesseract.
 
     ``full=True`` ignores any existing text layer, which is what a PDF with
@@ -1446,7 +1446,9 @@ def ocr_text(source: Path | bytes, max_pages: int = 80, dpi: int = 200,
     try:
         total = len(doc)
         parts: list[str] = []
-        for index in range(min(total, max_pages)):
+        start = max(0, start_page - 1)
+        end = min(total, end_page if end_page is not None else total, start + max_pages)
+        for index in range(start, end):
             page = doc[index]
             textpage = page.get_textpage_ocr(dpi=dpi, full=True, language=language)
             parts.append(page.get_text("text", textpage=textpage).strip())
@@ -1458,7 +1460,7 @@ def ocr_text(source: Path | bytes, max_pages: int = 80, dpi: int = 200,
             "pages": total,
             "metadata": dict(doc.metadata or {}, pages=total),
             "ocr": True,
-            "ocr_pages": min(total, max_pages),
+            "ocr_pages": max(0, end - start),
         }
     finally:
         doc.close()

@@ -5,10 +5,9 @@ cover the far more common case: you ran a search, three of the external hits
 look worth keeping, and you want them in your library without leaving the
 conversation.
 
-This writes metadata-only items (no PDF) through the Zotero local API, which
-is the same write path :mod:`zotero_import` already uses and which requires
-Zotero desktop to be running. Metadata is enriched from Crossref when the DOI
-resolves; otherwise whatever the caller supplies is used as-is.
+This writes metadata-only items (no PDF) through the same configured Web or
+local API write path as :mod:`zotero_import`. Metadata is enriched from
+Crossref or DataCite; otherwise the caller's metadata is used.
 
 Items already in the library are reported as skipped rather than duplicated —
 this is a write to the user's own library, and a silent duplicate is worse
@@ -135,13 +134,11 @@ async def save_items(items: list[dict]) -> SaveResult:
             error=f"Too many items ({len(items)}); {MAX_ITEMS} is the per-call limit."
         )
 
-    if not zotero.zot_config.local_enabled:
+    if not zotero.zot_config.local_enabled and not zotero.zot_config.web_api_available:
         return SaveResult(
             error=(
-                "Writing to Zotero needs the local API, which is disabled. "
-                "Set ZOTERO_LOCAL_ENABLED=true and make sure Zotero desktop is "
-                "running with 'Allow other applications on this computer to "
-                "communicate with Zotero' enabled."
+                "Writing to Zotero needs a configured Web API key with write access "
+                "or an enabled, writable local API."
             )
         )
 

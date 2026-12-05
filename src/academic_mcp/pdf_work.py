@@ -37,11 +37,14 @@ def _extract(source, markdown, pages=None):
     return result
 
 
-def _ocr(source):
+def _ocr(source, pages=None):
     from . import pdf_extractor
 
+    bounds = [int(value) for value in pages.split("-")] if pages else []
     return pdf_extractor.ocr_text(
         source,
+        start_page=bounds[0] if bounds else 1,
+        end_page=bounds[-1] if bounds else None,
         max_pages=int(os.getenv("OCR_MAX_PAGES", "80")),
         dpi=int(os.getenv("OCR_DPI", "200")),
         language=os.getenv("OCR_LANGUAGES", "eng"),
@@ -55,7 +58,7 @@ def needs_ocr(result) -> bool:
     pages = result.get("pages") or (result.get("metadata") or {}).get("pages")
     pages = pages if isinstance(pages, int) else None
     warnings = identity.assess_content(result.get("text") or "", pages=pages)
-    if any(w.startswith(("no_text_layer", "garbled_text")) for w in warnings):
+    if any(w.startswith(("no_text_layer", "garbled_text", "cover_sheet_only")) for w in warnings):
         return True
     words = len((result.get("text") or "").split())
     return bool(pages and pages >= 2 and words < 40 * pages)
@@ -64,7 +67,7 @@ def needs_ocr(result) -> bool:
 def _extract_child(sender, source, markdown, pages, task=None):
     try:
         if task == "ocr":
-            sender.send((True, _ocr(source)))
+            sender.send((True, _ocr(source, pages)))
             return
         sender.send((True, _extract(source, markdown, pages)))
     except Exception as exc:
@@ -75,8 +78,11 @@ def _extract_child(sender, source, markdown, pages, task=None):
 
 async def extract(source, markdown, pages=None):
     result = await _run(source, markdown, pages, None, float(os.getenv("PDF_PARSE_TIMEOUT_SECONDS", "120")))
-    if pages or os.getenv("OCR_ENABLED", "true").lower() in ("0", "false", "no"):
+    if os.getenv("OCR_ENABLED", "true").lower() in ("0", "false", "no"):
         return result
+    if pages:
+        bounds = [int(value) for value in pages.split("-")]
+        result["pages"] = bounds[-1] - bounds[0] + 1
     if not needs_ocr(result):
         return result
     from . import pdf_extractor
@@ -84,7 +90,7 @@ async def extract(source, markdown, pages=None):
     if not pdf_extractor.ocr_available():
         return result
     try:
-        recognised = await _run(source, markdown, None, "ocr", float(os.getenv("OCR_TIMEOUT_SECONDS", "300")))
+        recognised = await _run(source, markdown, pages, "ocr", float(os.getenv("OCR_TIMEOUT_SECONDS", "300")))
     except Exception as exc:
         import logging
 

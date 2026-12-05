@@ -92,7 +92,7 @@ def _set_expected(meta: dict | None) -> None:
     if not meta:
         return
     ctx = _current_ctx()
-    for key in ("title", "authors", "year", "venue"):
+    for key in ("title", "authors", "year", "venue", "doi"):
         value = meta.get(key)
         if value and not ctx.expected.get(key):
             ctx.expected[key] = value
@@ -139,8 +139,7 @@ def _soften_for_library(check, source: str, untrusted: bool):
     if check.rejected and _is_zotero_source(source) and not untrusted:
         return identity.IdentityCheck(
             identity.UNCERTAIN,
-            "the attachment's opening text does not show the library item's title; "
-            "check the attachment if this is not the work",
+            f"{check.reason}; check the attachment if this is not the work",
             check.expected_title, check.found_title,
         )
     return check
@@ -165,6 +164,7 @@ def _gate(
             text, ctx.expected.get("titles") or [ctx.expected.get("title") or ""],
             ctx.expected.get("authors"),
             pdf_title=pdf_title, page_title=page_title, html=_is_html_source(source),
+            expected_doi=requested_doi or str(ctx.expected.get("doi") or ""), page_doi=page_doi,
         )
     warnings = identity.assess_content(text, pages=pages)
     rejected = check.rejected and (not _is_zotero_source(source) or ctx.zotero_untrusted)
@@ -210,6 +210,7 @@ def _provenance_metadata(base: dict | None, check, warnings: list[str]) -> dict:
         for key, value in ctx.expected.items():
             if value and key != "titles":
                 meta[key] = value
+    meta["identity_version"] = 2
     meta["identity"] = check.to_dict()
     meta["content_warnings"] = list(warnings)
     return meta
@@ -266,6 +267,8 @@ def _needs_revalidation(cached: "text_cache.CachedArticle") -> bool:
     """Entries without a verdict, or with one a newer rule may overturn."""
     meta = cached.metadata if isinstance(cached.metadata, dict) else {}
     verdict = meta.get("identity")
+    if meta.get("identity_version", 0) < 2:
+        return True
     if not isinstance(verdict, dict):
         return True
     status = verdict.get("status")
@@ -335,7 +338,7 @@ _OCR_CANDIDATE_WARNINGS = ("no_text_layer", "cover_sheet_only", "very_short", "g
 def _needs_ocr_retry(cached: "text_cache.CachedArticle") -> bool:
     """A PDF entry extracted before OCR existed whose text is missing or scrambled."""
     meta = cached.metadata or {}
-    if meta.get("ocr_checked") or not cached.pdf_path or not Path(cached.pdf_path).exists():
+    if (meta.get("ocr_checked") and meta.get("ocr_version", 0) >= 2) or not cached.pdf_path or not Path(cached.pdf_path).exists():
         return False
     if not str(cached.pdf_path).lower().endswith(".pdf"):
         return False
@@ -387,7 +390,8 @@ async def _revalidate_cached(
     expected = await _expected_for(doi, zotero_key)
     if not expected.get("title"):
         return cached
-    kwargs = {"pdf_title": str(meta.get("pdf_title") or ""), "html": _is_html_source(cached.source)}
+    kwargs = {"pdf_title": str(meta.get("pdf_title") or ""), "html": _is_html_source(cached.source),
+              "expected_doi": doi if _is_real_doi(doi) else ""}
     check = identity.check_identity(cached.text, expected["title"], expected.get("authors"), **kwargs)
     if check.status != identity.PASS and _is_real_doi(doi):
         # The library may hold a preprint title for a published DOI.
@@ -436,6 +440,7 @@ async def _revalidate_cached(
         for key, value in expected.items():
             if value and key in ("title", "authors", "year"):
                 meta[key] = value
+    meta["identity_version"] = 2
     meta["identity"] = check.to_dict()
     meta["content_warnings"] = identity.assess_content(cached.text, pages=meta.get("pages"))
     if _is_zotero_source(cached.source):
@@ -962,12 +967,19 @@ async def _cache_pdf_and_return(
         parts = pages_str.split("-")
         start_page = int(parts[0])
         end_page = int(parts[1]) if len(parts) > 1 else start_page
-        extracted_text = (await pdf_work.extract(pdf_source, config.use_pymupdf4llm, pages_str))["text"]
+        extracted = await pdf_work.extract(pdf_source, config.use_pymupdf4llm, pages_str)
+        extracted_text = extracted["text"]
+        warnings = identity.assess_content(extracted_text, pages=end_page - start_page + 1)
+        if extracted.get("ocr"):
+            warnings.append("ocr_text: this page range was recognised by OCR and may contain recognition errors")
+        elif extracted.get("ocr_error"):
+            warnings.append(f"ocr_failed: {extracted['ocr_error']}")
         return FetchedArticle(
             doi=doi,
             text=extracted_text,
             source=f"pages {pages_str} ({source})",
             mode=FetchMode.full,
+            content_warnings=warnings,
         )
 
     result = await pdf_work.extract(pdf_source, config.use_pymupdf4llm)
@@ -986,13 +998,14 @@ async def _cache_pdf_and_return(
         pdf_meta["pages"] = _pages
     pdf_meta["full_extraction"] = True
     # Extracted by an OCR-capable pipeline: a sparse result is final.
-    pdf_meta["ocr_checked"] = True
+    pdf_meta["ocr_checked"] = not result.get("ocr_error")
+    pdf_meta["ocr_version"] = 2
     if result.get("ocr"):
         pdf_meta["ocr"] = True
 
     check, warnings, rejected = _gate(
         raw_text, source, pdf_title=str(_pdf_info.get("title") or ""),
-        pages=_pages if isinstance(_pages, int) else None,
+        pages=_pages if isinstance(_pages, int) else None, requested_doi=doi if _is_real_doi(doi) else "",
     )
     if result.get("ocr"):
         warnings = list(warnings) + [
@@ -1200,9 +1213,6 @@ async def _fetch_article(
                 logger.warning("Re-extraction of %s failed: %s", doi, exc)
     if cached_article:
         logger.debug("Article cache hit for %s", doi)
-        if cached_article.pdf_path:
-            # Gated inside: only verified web-fetched text is imported.
-            zotero_import.enqueue_zotero_import(doi, Path(cached_article.pdf_path), cached_article)
         # Backfill pdf_path for cache entries written before path persistence
         # was added.  Cheap: SQLite lookup + filesystem stat.
         if not cached_article.pdf_path:
@@ -1215,6 +1225,14 @@ async def _fetch_article(
                     pdf_path=_backfilled,
                 )
                 cached_article.pdf_path = _backfilled
+        if pages and cached_article.pdf_path and Path(cached_article.pdf_path).exists():
+            return await _cache_pdf_and_return(
+                Path(cached_article.pdf_path), doi, cached_article.source,
+                pages, mode, section_name, range_start, range_end,
+            )
+        zotero_import.enqueue_zotero_import(
+            doi, Path(cached_article.pdf_path) if cached_article.pdf_path else None, cached_article,
+        )
         # Re-run text heuristic when sections are empty OR when the cached
         # article used the text_heuristic path (may have been populated by an
         # older version of the heuristic that lacked footnote/running-header
@@ -1346,7 +1364,9 @@ async def _fetch_article(
                     # pages; the attachment itself is complete.
                     _use_pdf = bool(
                         _zot_pdf_str and Path(_zot_pdf_str).exists()
-                        and (not zot_result.get("text") or zot_result.get("truncated"))
+                        and (pages_str or not zot_result.get("text") or zot_result.get("truncated")
+                             or any(w.startswith(_OCR_CANDIDATE_WARNINGS) for w in
+                                    identity.assess_content(zot_result.get("text") or "")))
                     )
                     if zot_result.get("text") and not _use_pdf:
                         raw_text = zot_result["text"]

@@ -305,6 +305,9 @@ async def test_sparse_cached_pdf_is_re_extracted_once_with_ocr(tmp_path, monkeyp
     monkeypatch.setattr("academic_mcp.pdf_extractor.ocr_available", lambda: True)
     assert fetch._needs_ocr_retry(old)
     old.metadata["ocr_checked"] = True
+    # Old pipelines skipped cover-sheet PDFs; retry them once with the new rule.
+    assert fetch._needs_ocr_retry(old)
+    old.metadata["ocr_version"] = 2
     assert not fetch._needs_ocr_retry(old)
 
 

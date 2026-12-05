@@ -103,10 +103,23 @@ async def _extract(item):
             check = _identity.check_identity(
                 result["text"], item.get("title"), item.get("authors"),
                 pdf_title=str((result.get("metadata") or {}).get("title") or ""),
+                expected_doi=item.get("doi") or "",
             )
+            metadata["identity_version"] = 2
             metadata["identity"] = check.to_dict()
+            metadata["pages"] = result.get("pages")
+            metadata["full_extraction"] = True
+            metadata["ocr_checked"] = not result.get("ocr_error")
+            metadata["ocr_version"] = 2
             metadata["content_warnings"] = _identity.assess_content(
                 result["text"], pages=result.get("pages"))
+            if result.get("ocr"):
+                metadata["ocr"] = True
+                metadata["content_warnings"].append(
+                    f"ocr_text: recognised {result.get('ocr_pages')} of {result.get('pages')} pages; "
+                    "text may contain recognition errors")
+            elif result.get("ocr_error"):
+                metadata["content_warnings"].append(f"ocr_failed: {result['ocr_error']}")
             metadata["zotero_key"] = item["item_key"]
             metadata["attachment_key"] = attachment
             auto_imported = "auto-imported" in (item.get("tags") or [])
@@ -120,6 +133,10 @@ async def _extract(item):
                     # download: never let it stand in for the work.
                     _rejected.add((item["attachment_key"], item.get("attachment_md5") or ""))
                     return 0
+                metadata["identity"] = _identity.IdentityCheck(
+                    _identity.UNCERTAIN, f"{check.reason}; check the library attachment",
+                    check.expected_title, check.found_title,
+                ).to_dict()
             metadata["auto_import_checked_v2"] = True
             text_cache.put_cached(
                 item.get("doi") or "zotero:" + item["item_key"],

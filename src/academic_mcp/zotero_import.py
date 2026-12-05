@@ -128,6 +128,8 @@ def get_auto_import_hint(doi: str) -> str | None:
     last = _latest_attempt_by_doi.get(doi)
     if not last:
         return None
+    if last.get("status") == "queued":
+        return "[auto-import queued; check zotero_import_status for attachment completion]"
     if last.get("status") != "error":
         return None
 
@@ -485,7 +487,7 @@ async def _fetch_crossref_metadata(doi: str, client: httpx.AsyncClient) -> "dict
             timeout=15,
         )
         if resp.status_code != 200:
-            return None
+            return await _fetch_datacite_metadata(doi, client)
 
         work = resp.json().get("message") or {}
 
@@ -513,6 +515,39 @@ async def _fetch_crossref_metadata(doi: str, client: httpx.AsyncClient) -> "dict
         }
     except Exception as e:
         logger.warning("Crossref metadata fetch failed for %s: %s", doi, e)
+        return await _fetch_datacite_metadata(doi, client)
+
+
+async def _fetch_datacite_metadata(doi: str, client: httpx.AsyncClient) -> dict | None:
+    """Resolve DataCite records, including arXiv DOIs, to our metadata shape."""
+    try:
+        response = await client.get(f"https://api.datacite.org/dois/{doi}", timeout=15)
+        if response.status_code != 200:
+            return None
+        data = response.json().get("data", {}).get("attributes", {})
+        title = next((t["title"] for t in data.get("titles", []) if t.get("title")), "")
+        if not title:
+            return None
+        resource = (data.get("types") or {}).get("resourceTypeGeneral", "")
+        kind = {"Preprint": "posted-content", "JournalArticle": "journal-article",
+                "ConferencePaper": "proceedings-article", "Book": "book",
+                "BookChapter": "book-chapter", "Dissertation": "dissertation",
+                "Report": "report"}.get(resource, "other")
+        if doi.lower().startswith("10.48550/arxiv."):
+            kind = "posted-content"
+        return {
+            "title": title, "doi": doi, "crossref_type": kind,
+            "authors": [{"family": a.get("familyName", ""), "given": a.get("givenName", ""),
+                         "name": a.get("name", "")} for a in data.get("creators", [])],
+            "year": str(data.get("publicationYear") or ""),
+            "publisher": data.get("publisher") or "",
+            "container_title": "arXiv" if doi.lower().startswith("10.48550/arxiv.") else "",
+            "url": data.get("url") or f"https://doi.org/{doi}",
+            "abstract": next((d.get("description", "") for d in data.get("descriptions", [])
+                              if d.get("descriptionType") == "Abstract"), ""),
+        }
+    except Exception as exc:
+        logger.warning("DataCite metadata fetch failed for %s: %s", doi, exc)
         return None
 
 
@@ -572,7 +607,10 @@ def _resolve_zotero_item_type(
         return ztype
 
     if openalex_type:
-        return _OPENALEX_TO_ZOTERO_TYPE.get(openalex_type, "document")
+        # Search results and callers may supply native Zotero item types.
+        if openalex_type in set(_CROSSREF_TO_ZOTERO_TYPE.values()):
+            return openalex_type
+        return _OPENALEX_TO_ZOTERO_TYPE.get(openalex_type, _CROSSREF_TO_ZOTERO_TYPE.get(openalex_type, "document"))
 
     # Heuristic fallback
     src = source.lower()
@@ -688,8 +726,10 @@ def _build_zotero_item(
         item["reportType"] = ""
 
     else:
-        item["publicationTitle"] = cr.get("container_title") or cm.get("venue", "")
-        item["publisher"] = cr.get("publisher", "")
+        # Generic documents do not support publicationTitle or publisher.
+        venue = cr.get("container_title") or cm.get("venue", "")
+        if venue:
+            item["extra"] = f"Published in: {venue}"
 
     # Drop empty string values to keep the payload clean
     return {k: v for k, v in item.items() if v != "" and v != []}
