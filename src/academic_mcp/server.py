@@ -1580,6 +1580,28 @@ TOOLS = [
         },
         annotations={"readOnlyHint": False, "destructiveHint": False},
     ),
+    Tool(
+        name="source_health",
+        description=(
+            "Check that each retrieval pathway still works by asking it a question with a "
+            "known answer: Crossref, OpenAlex, Semantic Scholar, Unpaywall, scite, Primo, "
+            "CORE, HeinOnline (through the library proxy), Overton, the Zotero Web API and "
+            "the Scrapling browser. full=true also downloads a CORE full text and a "
+            "subscription PDF through the proxied browser (about 30 s more). Use it when "
+            "results look thin, to tell 'nothing exists' from 'a source is down'. A daily "
+            "run files a feedback item for each pathway that starts failing."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "full": {"type": "boolean", "default": False},
+                "only": {"type": "array", "items": {"type": "string"},
+                         "description": "Probe names to run, e.g. ['heinonline']."},
+            },
+            "additionalProperties": False,
+        },
+        annotations={"readOnlyHint": True},
+    ),
 ]
 
 
@@ -1689,6 +1711,11 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> Any:
         elif name == "get_feedback":
             item = await asyncio.to_thread(feedback.get, arguments["id"])
             return _json_result(item or {"error": "not_found", "id": arguments["id"]})
+        elif name == "source_health":
+            from . import source_health
+            results = await source_health.run(
+                full=bool(arguments.get("full")), only=arguments.get("only") or None)
+            return [TextContent(type="text", text=source_health.format_report(results))]
         elif name == "update_feedback":
             item = await asyncio.to_thread(
                 feedback.update,

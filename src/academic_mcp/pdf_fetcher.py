@@ -263,13 +263,172 @@ async def fetch_proxied(url: str) -> Path | None:
         ) as client:
             async with client.stream("GET", url) as resp:
                 if resp.status_code != 200:
+                    # Logged, not just noted: proxied refusals were invisible
+                    # for months while publishers' bot walls blocked them.
+                    logger.warning("Institutional proxy: %s for %s",
+                                   _status_reason(resp.status_code), url[:160])
                     _note_attempt(url, "institutional proxy", _status_reason(resp.status_code))
                     return None
                 return await _stream_to_cache(url, resp)
     except httpx.RequestError as e:
-        logger.debug("Proxied fetch failed for %s: %s", url, e)
+        logger.warning("Institutional proxy: network error for %s: %s", url[:160], e)
         _note_attempt(url, "institutional proxy", f"network error: {type(e).__name__}")
     return None
+
+
+# ---------------------------------------------------------------------------
+# Strategy 2b: PDF bytes from inside a (proxied) browser session
+# ---------------------------------------------------------------------------
+#
+# Taylor & Francis, OUP and Wiley answer every plain HTTP client, direct or
+# through the institutional proxy, with a Cloudflare challenge, and
+# ScienceDirect blocks it outright, so subscription PDFs never came through
+# the proxy (none in the cache as of December 2026). A stealth browser
+# routed through the proxy passes the challenge and is recognised as the
+# institution, but a one-shot browser fetch of a PDF returns only Chrome's
+# viewer wrapper. So a session is opened, the PDF address loaded (setting the
+# cookies), and the bytes fetched from inside the page with fetch(), which
+# is same-origin once the page sits on the PDF (OUP redirects to a signed
+# silverchair link first). Measured: T&F, OUP and Springer PDFs in ~8 s.
+
+_IN_PAGE_FETCH = """async (a) => {
+  const r = await fetch(location.href, {credentials: 'include'});
+  const type = r.headers.get('content-type') || '';
+  const b = new Uint8Array(await r.arrayBuffer());
+  const head = String.fromCharCode.apply(null, b.subarray(0, 5));
+  if (head !== '%PDF-' || b.length > a.max) {
+    return {status: r.status, type: type, size: b.length, pdf: head === '%PDF-'};
+  }
+  let s = '';
+  for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000));
+  return {status: r.status, type: type, size: b.length, pdf: true, b64: btoa(s)};
+}"""
+_IN_PAGE_MAX_BYTES = 60 * 1024 * 1024
+# When the address lands on an article page instead of the PDF, its own PDF
+# link: ScienceDirect's "pdfft?md5=...&pid=..." for the same article (the
+# md5 is tied to that page load, so a link from an earlier visit lands on
+# HTML), else the page's citation_pdf_url.
+_PAGE_PDF_LINK = """() => {
+  const m = location.pathname.match(/\\/pii\\/([^/]+)/);
+  const pii = m ? m[1] : null;
+  const hrefs = Array.from(document.querySelectorAll('a[href]')).map(a => a.href);
+  let next = hrefs.find(h => /\\/pdfft\\?/.test(h) && (!pii || h.includes(pii)));
+  if (!next) {
+    const meta = document.querySelector('meta[name="citation_pdf_url"]');
+    next = meta ? meta.content : null;
+  }
+  return {next: next && next !== location.href ? next : null};
+}"""
+
+
+def _evaluate_payload(result) -> dict:
+    from .scrapling_client import result_text
+    structured = getattr(result, "structuredContent", None)
+    data = structured if isinstance(structured, dict) else None
+    if data is None:
+        try:
+            data = json.loads(result_text(result))
+        except Exception:
+            return {}
+    if isinstance(data, dict) and isinstance(data.get("result"), dict):
+        data = data["result"]
+    return data if isinstance(data, dict) else {}
+
+
+async def fetch_pdf_in_browser(url: str, use_proxy: bool = True) -> Path | None:
+    """Download a PDF through a stealth browser session (proxied when configured)."""
+    if not config.use_stealth_browser or not (config.scrapling_mcp_url or "").strip():
+        return None
+    from .scrapling_client import call_tool, describe_error, result_text, scrapling_session
+    import uuid
+
+    session_id = f"pdf-{uuid.uuid4().hex[:10]}"
+    open_args: dict = {"session_type": "stealthy", "session_id": session_id, "solve_cloudflare": True}
+    if use_proxy and config.gost_proxy_url:
+        open_args["proxy"] = config.gost_proxy_url
+    try:
+        async with scrapling_session(read_timeout=180) as session:
+            opened = await call_tool(session, "open_session", open_args)
+            if opened.isError:
+                logger.warning("Browser PDF fetch: could not open a session: %s", result_text(opened)[:200])
+                return None
+            try:
+                async def load_and_read(target: str, lean: bool) -> dict | None:
+                    # Lean loads (no images, fonts, media) cut ScienceDirect
+                    # from ~95 s to ~35 s, but Cloudflare's challenge on T&F
+                    # then fails, so a challenge is retried with everything.
+                    page = await call_tool(session, "browser_fetch", {
+                        "url": target, "session_id": session_id, "solve_cloudflare": True,
+                        "timeout": 45000, "disable_resources": lean,
+                    })
+                    if page.isError:
+                        logger.info("Browser PDF fetch: %s failed: %s", target[:160], result_text(page)[:200])
+                        return None
+                    got = await call_tool(session, "browser_evaluate", {
+                        "session_id": session_id, "expression": _IN_PAGE_FETCH,
+                        "arg": {"max": _IN_PAGE_MAX_BYTES},
+                    })
+                    if got.isError:
+                        logger.info("Browser PDF fetch: in-page fetch failed for %s: %s",
+                                    target[:160], result_text(got)[:200])
+                        return {}
+                    return _evaluate_payload(got)
+
+                # At most three loads: lean; then the page's own PDF link
+                # (ScienceDirect), lean; then the address with everything
+                # loaded (Cloudflare challenges on T&F, OUP's redirect).
+                data = await load_and_read(url, lean=True)
+                if data is None:
+                    _note_attempt(url, "browser", "page load failed")
+                    return None
+                challenged = data.get("status") in (403, 429, 503)
+                if not data.get("pdf") and not challenged:
+                    link = await call_tool(session, "browser_evaluate", {
+                        "session_id": session_id, "expression": _PAGE_PDF_LINK})
+                    target = "" if link.isError else (_evaluate_payload(link).get("next") or "")
+                    if target and target != url:
+                        logger.info("Browser PDF fetch: following the page's PDF link %s", target[:160])
+                        data = await load_and_read(target, lean=True) or data
+                if not data.get("pdf"):
+                    data = await load_and_read(url, lean=False) or data
+                if data.get("b64"):
+                    raw = base64.b64decode(data["b64"])
+                    if _is_pdf_header(raw):
+                        path = _save_bytes_to_cache(url, raw)
+                        if path:
+                            logger.info("Browser PDF fetch%s: %s (%d bytes)",
+                                        " via institutional proxy" if "proxy" in open_args else "",
+                                        url[:160], len(raw))
+                        return path
+                reason = (f"browser got {data.get('type') or 'no content'} (HTTP {data.get('status')})"
+                          if data else "browser returned nothing")
+                logger.info("Browser PDF fetch: no PDF at %s: %s", url[:160], reason)
+                _note_attempt(url, "browser", reason)
+                return None
+            finally:
+                try:
+                    await session.call_tool("close_session", {"session_id": session_id})
+                except Exception:
+                    pass
+    except Exception as exc:
+        logger.warning("Browser PDF fetch failed for %s: %s", url[:160], describe_error(exc))
+    return None
+
+
+async def fetch_pdf_url(url: str, use_proxy: bool = False) -> tuple[Path | None, str]:
+    """A publisher PDF link: plain HTTP, then the proxy, then a proxied browser.
+
+    Returns (path, how) with how one of "direct", "proxied", "browser".
+    """
+    path = await fetch_direct(url)
+    if path:
+        return path, "direct"
+    if use_proxy:
+        path = await fetch_proxied(url)
+        if path:
+            return path, "proxied"
+    path = await fetch_pdf_in_browser(url, use_proxy=use_proxy)
+    return (path, "browser") if path else (None, "")
 
 
 # ---------------------------------------------------------------------------
@@ -420,7 +579,8 @@ async def _discover_tool(session) -> str | None:
 async def _mcp_call(session, tool_name: str, arguments: dict):
     """Call a remote MCP tool. Returns the ``CallToolResult`` or None."""
     try:
-        result = await session.call_tool(tool_name, arguments)
+        from .scrapling_client import call_tool
+        result = await call_tool(session, tool_name, arguments)
         if result.isError:
             err = "".join(
                 getattr(c, "text", "") for c in result.content
@@ -546,7 +706,10 @@ def _extract_pdf_link_from_html(html: str, base_url: str) -> str | None:
     for pattern in patterns:
         match = re.search(pattern, html, re.IGNORECASE)
         if match:
-            href = match.group(1)
+            # Attribute values are HTML-escaped: ScienceDirect's PDF link is
+            # "pdfft?md5=...&amp;pid=...". Only ampersands are decoded
+            # (html.unescape would turn "&sect" into "§").
+            href = re.sub(r"&(?:amp|#38|#x26);", "&", match.group(1))
             if href.startswith("//"):
                 return f"https:{href}"
             if href.startswith("/"):

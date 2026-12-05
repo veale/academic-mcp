@@ -156,6 +156,8 @@ def _run_sse(port: int):
     async def lifespan(app):
         asyncio.create_task(_startup_sync())
         asyncio.create_task(_nightly_sync_loop())
+        from .source_health import daily_loop as _health_loop
+        asyncio.create_task(_health_loop())
         yield
 
     app = Starlette(
@@ -249,6 +251,8 @@ def _run_streamable_http(port: int):
         async with session_manager.run():
             asyncio.create_task(_startup_sync())
             asyncio.create_task(_nightly_sync_loop())
+            from .source_health import daily_loop as _health_loop
+            asyncio.create_task(_health_loop())
             yield
 
     # Both `/mcp` and `/mcp/` should reach the streamable-http handler so

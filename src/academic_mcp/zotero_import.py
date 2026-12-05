@@ -648,7 +648,7 @@ def _build_zotero_item(
         "itemType": item_type,
         "title": cr.get("title") or cm.get("title", ""),
         "DOI": doi,
-        "url": cr.get("url") or f"https://doi.org/{doi}",
+        "url": cr.get("url") or (f"https://doi.org/{doi}" if doi else cm.get("url", "")),
         "accessDate": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "abstractNote": abstract,
         "tags": tags,

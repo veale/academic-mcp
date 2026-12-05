@@ -159,11 +159,19 @@ def check_identity(
             return re.sub(r"^https?://(?:dx\.)?doi\.org/", "", value.strip(), flags=re.I).lower().rstrip(".,;)")
 
         declared = [page_doi] if page_doi else []
-        for line in (text or "")[:12000].splitlines():
+        lines = (text or "")[:12000].splitlines()
+        for i, line in enumerate(lines):
             if re.fullmatch(r"\s*(?:\d+[. ]+)?(?:references|bibliography|works cited)\s*", line, re.I):
                 break
-            if re.search(r"published online by|^\s*(?:https?://(?:dx\.)?doi\.org/|doi\s*:)", line, re.I):
+            # Cover-page forms: a line starting with the DOI link or "DOI:",
+            # CUP's "published online by", and Taylor & Francis's
+            # "To link to this article: https://doi.org/..." and citation
+            # line ending "DOI:" with the DOI on the next line.
+            if re.search(r"published online by|to link to this article|^\s*(?:https?://(?:dx\.)?doi\.org/|doi\s*:)",
+                         line, re.I):
                 declared.extend(re.findall(r"10\.\d{4,9}/[^\s<>\"]+", line, re.I))
+            if re.search(r"\bdoi\s*:\s*$", line, re.I) and i + 1 < len(lines):
+                declared.extend(re.findall(r"^\s*(10\.\d{4,9}/[^\s<>\"]+)", lines[i + 1], re.I))
         identifiers = {normalise(value) for value in declared if value}
         if len(identifiers) == 1 and normalise(expected_doi) not in identifiers:
             other = next(iter(identifiers))

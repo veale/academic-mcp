@@ -34,7 +34,8 @@ An MCP server that searches academic papers, fetches full text, and returns cont
 │  └── refresh_zotero_index  (rebuild DOI + FTS5 cache + diagnostics)│
 │  ├── semantic_search_zotero (vector search over Zotero index)     │
 │  ├── semantic_index_status / semantic_index_rebuild               │
-│  └── zotero_import_status (auto-import queue + error diagnostics) │
+│  ├── zotero_import_status (auto-import queue + error diagnostics) │
+│  └── source_health       (known-answer check of every pathway)   │
 │                                                                  │
 │  search_papers / search_zotero: hybrid BM25 (FTS5) + semantic    │
 │  fusion; pooled HTTP clients + short-TTL cache; diagnostics=true  │
@@ -55,50 +56,62 @@ An MCP server that searches academic papers, fetches full text, and returns cont
 │  │    • zotero_key with no attachment → promotes item url   │    │
 │  ├──────────────────────────────────────────────────────────┤    │
 │  │ 0.5 URL TIER  (doi-less items — theses, reports, etc.)   │    │
-│  │    a) .pdf extension → direct HTTP fetch                 │    │
-│  │    b) HEAD probe for application/pdf content-type        │    │
-│  │    c) Stealth browser → landing page extraction          │    │
+│  │    a) HeinOnline article URL → proxied HTTP → PDF        │    │
+│  │    b) .pdf extension → direct HTTP fetch                 │    │
+│  │    c) HEAD probe for application/pdf content-type        │    │
+│  │    d) Stealth browser → landing page extraction          │    │
 │  │       Stable cache key: url:<sha256-16>                  │    │
 │  ├──────────────────────────────────────────────────────────┤    │
-│  │ 1. SSRN DOI REMAP  (if doi starts with 10.2139/ssrn.)   │    │
-│  │    a) OpenAlex → published DOI + OA PDF URLs             │    │
-│  │    b) Semantic Scholar → externalIds mapping             │    │
-│  │    c) Crossref → relation.is-preprint-of                 │    │
-│  │    d) Title search in OpenAlex / S2 / CORE               │    │
-│  │    e) Re-enter pipeline with published DOI if found      │    │
+│  │ 1. SSRN DOI REMAP  (if doi starts with 10.2139/ssrn.)    │    │
+│  │    a) OpenAlex / S2 / Crossref → published DOI, OA URLs  │    │
+│  │    b) Strict title search in OpenAlex / S2 / CORE        │    │
+│  │    c) Primo (library catalogue): published version,      │    │
+│  │       free repository copy, law-journal signal           │    │
+│  │    d) Re-enter pipeline with published DOI if found      │    │
 │  ├──────────────────────────────────────────────────────────┤    │
 │  │ 2. DIRECT HTTP (Unpaywall / S2 / OpenAlex OA URLs)       │    │
-│  │    Fast HTTP GET, no browser, handles arXiv/PMC/SSRN     │    │
+│  │    Fast HTTP GET, no browser, handles arXiv/PMC          │    │
 │  ├──────────────────────────────────────────────────────────┤    │
 │  │ 3. CORE.ac.uk  (300M+ papers, 40M+ PDFs)                 │    │
-│  │    DOI lookup → title search → /outputs/{id}/download    │    │
+│  │    DOI lookup → title search (punctuation stripped)      │    │
+│  │    → output id → /outputs/{id}/download                  │    │
+│  │    → else the record's source full-text URLs             │    │
 │  ├──────────────────────────────────────────────────────────┤    │
 │  │ 4. WEB SEARCH  (Serper / Brave)                          │    │
 │  │    "Title" filetype:pdf + author — trusted domains only  │    │
 │  ├──────────────────────────────────────────────────────────┤    │
-│  │ 5. STEALTH BROWSER (DOI landing page)                    │    │
-│  │    a) citation_pdf_url meta tag → direct/proxied fetch   │    │
-│  │    b) HTML article extraction via trafilatura (≥1500 wds)│    │
-│  │    c) <a>-tag PDF link scanning → direct/proxied fetch   │    │
-│  │    d) GOST proxy on candidate URLs (institutional access)│    │
-│  │    e) Scrapling on candidate URLs (last resort)          │    │
+│  │ 5. DOI LANDING PAGE  (stealth browser)                   │    │
+│  │    a) citation_pdf_url → direct → proxied → browser      │    │
+│  │    b) Repository / free-copy links on the page           │    │
+│  │    c) HTML article text via trafilatura (≥1500 words)    │    │
+│  │    d) <a>-tag PDF link → direct → proxied → browser      │    │
+│  │    e) GOST proxy on candidate URLs                       │    │
+│  │    f) Proxied browser on candidate URLs (last resort)    │    │
+│  │    Browser PDF = in-page fetch in a Scrapling session,   │    │
+│  │    so Cloudflare-fronted publishers (T&F, OUP, Wiley,    │    │
+│  │    ScienceDirect) work; a PDF is preferred to page text  │    │
 │  ├──────────────────────────────────────────────────────────┤    │
-│  │ 6. HEINONLINE  (law reviews — persistent session)        │    │
-│  │    Scrapling open_session → search → article → PDF       │    │
-│  │    Requires GOST_PROXY_URL + SCRAPLING_MCP_URL           │    │
+│  │ 6. HEINONLINE  (law reviews; automatic for law papers)   │    │
+│  │    Title search → article → PDF, plain HTTP through      │    │
+│  │    the proxy (signed in by IP).  Requires GOST_PROXY_URL │    │
 │  ├──────────────────────────────────────────────────────────┤    │
 │  │ 7. SSRN COOKIES  (authenticated SSRN access)             │    │
 │  │    Scrapling session + injected cookies from Firefox     │    │
 │  │    Requires SSRN_COOKIES + SCRAPLING_MCP_URL             │    │
 │  ├──────────────────────────────────────────────────────────┤    │
 │  │ 8. LLM FALLBACK  (actionable failure message)            │    │
-│  │    SSRN papers: direct download link + Zotero connector  │    │
-│  │    Other: DOI URL + Zotero / conversation attachment     │    │
+│  │    Hands the item to the user's Zotero Connector         │    │
+│  │    (via the library proxy) or asks for an attachment     │    │
 │  └──────────────────────────────────────────────────────────┘    │
 │                                                                  │
+│  Every PDF is identity-checked against the expected record       │
+│  (title, authors, declared DOI) before it is cached or saved.    │
+│                                                                  │
 │  Background (non-blocking):                                      │
-│  └── ZOTERO AUTO-IMPORT  (AUTO_IMPORT_TO_ZOTERO=true)           │
-│       Web-fetched PDFs → Crossref metadata → Zotero library      │
+│  ├── ZOTERO AUTO-IMPORT  (AUTO_IMPORT_TO_ZOTERO=true)            │
+│  │    Web-fetched PDFs → Crossref metadata → Zotero library      │
+│  └── SOURCE HEALTH  (daily 05:00; source_health tool)            │
+│       Known-answer probe per pathway; files feedback on failure  │
 └──────────────────────────────────────────────────────────────────┘
 ```
 

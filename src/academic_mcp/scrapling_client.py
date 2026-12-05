@@ -11,6 +11,7 @@ any other module opens a Scrapling connection itself.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -89,3 +90,26 @@ async def scrapling_session(
         async with ClientSession(read_stream, write_stream) as session:
             await session.initialize()
             yield session
+
+
+# The remote server drives one browser; a second browser call while one is
+# running fails with "Scrapling is busy with another browser operation"
+# (11 times in three weeks of use, each a lost fetch).
+_BUSY = "is busy"
+_BUSY_DELAYS = (2.0, 4.0, 8.0, 12.0)
+
+
+def result_text(result) -> str:
+    return "".join(getattr(c, "text", "") or "" for c in getattr(result, "content", None) or [])
+
+
+async def call_tool(session, name: str, arguments: dict):
+    """``session.call_tool`` that waits and retries while the browser is busy."""
+    result = await session.call_tool(name, arguments)
+    for delay in _BUSY_DELAYS:
+        if not (getattr(result, "isError", False) and _BUSY in result_text(result)):
+            break
+        logger.info("Scrapling busy; retrying %s in %.0f s", name, delay)
+        await asyncio.sleep(delay)
+        result = await session.call_tool(name, arguments)
+    return result

@@ -660,12 +660,14 @@ async def _extract_from_landing_page(
     citation_pdf = meta.get("citation_pdf_url", "")
     if citation_pdf:
         logger.info("Found citation_pdf_url: %s", citation_pdf)
-        path = await pdf_fetcher.fetch_direct(citation_pdf)
-        if not path and use_proxy:
-            path = await pdf_fetcher.fetch_proxied(citation_pdf)
+        # The publisher's PDF is preferred to the page text even when the
+        # page carries the full article: it has page numbers for pinpoint
+        # citation and can be attached in Zotero. Publishers behind bot
+        # walls need the browser; the page text remains the fallback.
+        path, how = await pdf_fetcher.fetch_pdf_url(citation_pdf, use_proxy=use_proxy)
         if path:
             return {
-                "text": None, "source": "citation_pdf_url (direct)",
+                "text": None, "source": f"citation_pdf_url ({how})",
                 "pdf_path": path,
                 "sections": None, "section_detection": None, "word_count": None,
             }
@@ -703,7 +705,7 @@ async def _extract_from_landing_page(
 
     # Last-resort PDF link scan from HTML.
     pdf_link = pdf_fetcher._extract_pdf_link_from_html(html, effective_url)
-    if pdf_link:
+    if pdf_link and pdf_link != citation_pdf:
         logger.info("Trying PDF link found in HTML: %s", pdf_link)
         path = await pdf_fetcher.fetch_direct(pdf_link)
         if not path and use_proxy:
@@ -711,6 +713,18 @@ async def _extract_from_landing_page(
         if path:
             return {
                 "text": None, "source": "html_pdf_link",
+                "pdf_path": path,
+                "sections": None, "section_detection": None, "word_count": None,
+            }
+
+    # Publishers behind bot walls (T&F, OUP, Wiley, Springer) refuse plain
+    # HTTP even through the proxy; a proxied browser session gets the PDF.
+    if pdf_link and pdf_link != citation_pdf:
+        path = await pdf_fetcher.fetch_pdf_in_browser(pdf_link, use_proxy=use_proxy)
+        if path:
+            return {
+                "text": None,
+                "source": "html_pdf_link (browser)",
                 "pdf_path": path,
                 "sections": None, "section_detection": None, "word_count": None,
             }
@@ -2091,10 +2105,12 @@ async def _fetch_article(
                                     pages_str, mode, section_name, range_start, range_end,
                                 )
 
-                    # ── Step 5: Scrapling on candidate URLs (last resort) ────────────
+                    # ── Step 5: Browser on candidate URLs (last resort) ─────────────
+                    # A one-shot browser fetch of a PDF returns only the viewer
+                    # page, so the bytes are fetched inside a browser session.
                     if result is None and config.use_stealth_browser:
-                        for candidate in candidate_urls:
-                            scrap_path, _html, _scrap_url = await pdf_fetcher.fetch_with_scrapling(
+                        for candidate in candidate_urls[:3]:
+                            scrap_path = await pdf_fetcher.fetch_pdf_in_browser(
                                 candidate["url"], use_proxy=use_proxy
                             )
                             if scrap_path:

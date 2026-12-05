@@ -66,6 +66,7 @@ def test_document_venue_uses_extra_instead_of_invalid_fields():
     assert item["extra"] == "Published in: Archive"
     assert "publicationTitle" not in item
     assert "publisher" not in item
+    assert not item.get("url")  # not a bare "https://doi.org/"
 
 
 async def test_arxiv_doi_save_falls_back_to_datacite(monkeypatch):
@@ -174,3 +175,18 @@ async def test_page_request_on_cached_pdf_uses_range_ocr(tmp_path, monkeypatch):
     assert any(w.startswith("ocr_text") for w in result.content_warnings)
     # A page subset must never replace the complete cached document.
     assert text_cache.get_cached(doi).text == "JSTOR cover"
+
+
+def test_taylor_francis_cover_page_doi_is_read():
+    """T&F covers give the article DOI as "To link to this article:" and after a trailing "DOI:"."""
+    title = "Netflix recommends: algorithms, film choice, and the history of the taste"
+    cover = (
+        "Information, Communication & Society\n" + title + "\n"
+        "To cite this article: A. Reviewer (2024) " + title + ", Information, Communication & Society, 27:6, 1268-1271, DOI:\n"
+        "10.1080/1369118X.2023.2252485\n"
+        "To link to this article:  https://doi.org/10.1080/1369118X.2023.2252485\n"
+        "https://doi.org/10.1080/1369118X.2023.2252480\n"
+        + "Review text about recommendation. " * 40
+    )
+    check = identity.check_identity(cover, title, expected_doi="10.1080/1369118x.2023.2252485")
+    assert check.status == identity.PASS, check.reason
