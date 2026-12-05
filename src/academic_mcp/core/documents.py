@@ -490,6 +490,80 @@ def cached_document(url: str) -> "text_cache.CachedArticle | None":
 
 
 # ---------------------------------------------------------------------------
+# Overton metadata (policy documents)
+# ---------------------------------------------------------------------------
+
+def _host(url: str) -> str:
+    host = (urlparse(url or "").hostname or "").lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+async def _overton_record(url: str, policy_document_id: str | None):
+    """The Overton record for *url*: by id when given, else from recent searches.
+
+    Returns ``(record | None, warning)``. A record fetched by id is only used
+    when the URL is on the same site as the document Overton describes, so a
+    mismatched id cannot retitle an unrelated file.
+    """
+    from .. import overton
+
+    if not overton.available():
+        return None, ""
+    if not policy_document_id:
+        return overton.lookup_url(url), ""
+    try:
+        record = await overton.get_document(policy_document_id)
+    except Exception as exc:
+        return None, f"Overton metadata unavailable: {overton.redact(str(exc))}"
+    if record is None:
+        return None, f"No Overton document with id {policy_document_id}; metadata not applied."
+    known = {_host(u) for u in (record.pdf_url, record.document_url,
+                                *(m.pdf_url for m in record.mentions)) if u}
+    if _host(url) not in known:
+        return None, (
+            f"Overton document {policy_document_id} is published on {', '.join(sorted(known)) or 'another site'}, "
+            f"not {_host(url)}; its metadata was not applied."
+        )
+    return record, ""
+
+
+def apply_overton(cached: "text_cache.CachedArticle", record) -> "text_cache.CachedArticle":
+    """Attach Overton's bibliographic metadata to a cached document (persisted)."""
+    meta = dict(cached.metadata or {})
+    fields = record.zotero_fields()
+    fields["id"] = record.policy_document_id
+    if meta.get("overton") == fields:
+        return cached
+    meta["overton"] = fields
+    meta["title"] = record.title
+    if record.authors:
+        meta["authors"] = record.authors
+    return text_cache.put_cached(
+        cached.doi, cached.text, cached.source,
+        sections=cached.sections, section_detection=cached.section_detection,
+        word_count=cached.word_count, metadata=meta,
+        pdf_path=cached.pdf_path, html_path=cached.html_path,
+    )
+
+
+_ORG_WORDS = re.compile(
+    r"\b(institute|institution|office|ministry|department|agency|commission|bank|council|"
+    r"organi[sz]ation|government|authority|university|cent(?:re|er)|committee|parliament|"
+    r"foundation|association|board|service|group|forum|programme|program|secretariat|"
+    r"court|tribunal|union|network|trust|society|fund|unit)\b",
+    re.IGNORECASE,
+)
+
+
+def _creator(name: str, is_org: bool) -> dict:
+    name = " ".join(name.split())
+    if is_org or " " not in name or _ORG_WORDS.search(name):
+        return {"creatorType": "author", "name": name}
+    first, last = name.rsplit(" ", 1)
+    return {"creatorType": "author", "firstName": first, "lastName": last}
+
+
+# ---------------------------------------------------------------------------
 # Zotero (only on request)
 # ---------------------------------------------------------------------------
 
@@ -511,6 +585,33 @@ async def save_to_zotero(cached: "text_cache.CachedArticle") -> str:
 
     from datetime import UTC, datetime
 
+    policy = meta.get("overton") or {}
+    if policy:
+        # A policy document Overton has catalogued: save it as a report with
+        # its issuing body, date and place instead of a bare web document.
+        is_org = bool(policy.get("authors_are_organizations"))
+        authors = [a for a in policy.get("authors") or [] if str(a).strip()]
+        if is_org and authors == [policy.get("institution")]:
+            authors = []  # the institution field already says who issued it
+        item = {
+            "itemType": "report",
+            "title": (policy.get("title") or meta.get("title") or url)[:500],
+            "institution": policy.get("institution") or "",
+            "date": policy.get("date") or "",
+            "place": policy.get("place") or "",
+            "reportType": policy.get("reportType") or "",
+            "language": policy.get("language") or "",
+            "url": url,
+            "accessDate": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "extra": policy.get("extra") or "",
+            "tags": [{"tag": "fetched-document"}, {"tag": "policy-document"}],
+            "creators": [_creator(a, is_org) for a in authors[:10]],
+        }
+        key, error, _ = await zotero_import._create_zotero_item({k: v for k, v in item.items() if v})
+        if not key:
+            return f"Zotero: not saved — {zotero_import._friendly_import_error(error or 'unknown error')}"
+        return await _attach_document_file(cached, key, item, "report")
+
     item: dict = {
         "itemType": "document",
         "title": (meta.get("title") or url)[:500],
@@ -528,17 +629,24 @@ async def save_to_zotero(cached: "text_cache.CachedArticle") -> str:
     key, error, _ = await zotero_import._create_zotero_item({k: v for k, v in item.items() if v})
     if not key:
         return f"Zotero: not saved — {zotero_import._friendly_import_error(error or 'unknown error')}"
+    return await _attach_document_file(cached, key, item, "document")
+
+
+async def _attach_document_file(cached, key: str, item: dict, label: str) -> str:
+    from .. import zotero_import
+
+    meta = cached.metadata or {}
     if meta.get("document_kind") == "pdf" and cached.pdf_path and Path(cached.pdf_path).exists():
         filename = zotero_import._generate_pdf_filename(item)
         if await zotero_import._attach_pdf_to_item(key, Path(cached.pdf_path), filename):
-            return f"Zotero: saved as document item {key} with the PDF attached."
-        return (f"Zotero: saved as document item {key}, but attaching the PDF failed "
+            return f"Zotero: saved as {label} item {key} with the PDF attached."
+        return (f"Zotero: saved as {label} item {key}, but attaching the PDF failed "
                 f"({zotero_import._last_attachment_error or 'unknown error'}).")
     kind = meta.get("document_kind")
     if kind and kind != "html":
-        return (f"Zotero: saved as document item {key} with its URL; the {KINDS[kind][1]} file "
+        return (f"Zotero: saved as {label} item {key} with its URL; the {KINDS[kind][1]} file "
                 "itself was not attached (only PDFs are uploaded).")
-    return f"Zotero: saved as document item {key} with its URL."
+    return f"Zotero: saved as {label} item {key} with its URL."
 
 
 # ---------------------------------------------------------------------------
@@ -564,6 +672,7 @@ async def fetch_document(
     use_proxy: bool = False,
     refresh: bool = False,
     save: bool = False,
+    policy_document_id: str | None = None,
 ) -> DocumentResult:
     from .fetch import _apply_mode_filter
 
@@ -588,6 +697,17 @@ async def fetch_document(
             out.error = f"Retrieved {url} but could not convert it: {exc}"
             return out
         cached = store(url, download, converted)
+
+    record, warning = await _overton_record(url, policy_document_id)
+    if record is not None:
+        try:
+            cached = apply_overton(cached, record)
+        except Exception as exc:
+            logger.warning("Applying Overton metadata to %s failed: %s", url, exc)
+    if warning:
+        meta = dict(cached.metadata or {})
+        meta["content_warnings"] = [*(meta.get("content_warnings") or []), warning]
+        cached.metadata = meta  # shown once; not persisted
     out.cached = cached
 
     if mode == "auto":

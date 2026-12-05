@@ -13,11 +13,11 @@ from mcp.server import Server
 from mcp.types import CallToolResult, Tool, TextContent
 
 try:
-    from . import apis, content_extractor, core_api, feedback, pdf_fetcher, pdf_extractor, scite, text_cache, web_search, zotero, zotero_import, zotero_sqlite
+    from . import apis, content_extractor, core_api, feedback, overton, pdf_fetcher, pdf_extractor, scite, text_cache, web_search, zotero, zotero_import, zotero_sqlite
     from .config import config
     from .reranker import rerank_results
 except ImportError:
-    from academic_mcp import apis, content_extractor, core_api, feedback, pdf_fetcher, pdf_extractor, scite, text_cache, web_search, zotero, zotero_import, zotero_sqlite
+    from academic_mcp import apis, content_extractor, core_api, feedback, overton, pdf_fetcher, pdf_extractor, scite, text_cache, web_search, zotero, zotero_import, zotero_sqlite
     from academic_mcp.config import config
     from academic_mcp.reranker import rerank_results
 
@@ -171,7 +171,12 @@ TOOLS = [
             "Use domain_hint='law' when the query involves legal scholarship, law "
             "review articles, or legal academic research. This triggers a specialised "
             "Primo search constrained to law journals, which covers HeinOnline and "
-            "other legal databases not indexed by Semantic Scholar or OpenAlex."
+            "other legal databases not indexed by Semantic Scholar or OpenAlex.\n\n"
+            "POLICY & GREY LITERATURE: these sources hold scholarly work only. For "
+            "government, parliamentary, IGO (OECD, WHO, World Bank, UN) and think-tank "
+            "publications use search_policy, or set include_policy=true here to add a "
+            "separate list of matching policy documents from Overton. Papers shown are "
+            "also marked with how many policy documents cite them (policy_counts)."
         ),
         inputSchema={
             "type": "object",
@@ -291,6 +296,27 @@ TOOLS = [
                     ),
                     "default": False,
                 },
+                "policy_counts": {
+                    "type": "boolean",
+                    "description": (
+                        "Mark each paper shown with how many policy documents cite it "
+                        "(Overton; one batched lookup, adds ~2-4 s). Default true when "
+                        "Overton is configured; false skips it."
+                    ),
+                    "default": True,
+                },
+                "include_policy": {
+                    "type": "boolean",
+                    "description": (
+                        "Also search Overton's policy-document index (government, "
+                        "parliament, IGO and think-tank publications) and show the top "
+                        "matches as a separate POLICY DOCUMENTS list after the papers. "
+                        "They are not mixed into the paper ranking. Use when the "
+                        "question concerns policy, regulation or how research is used "
+                        "in practice. Default false; needs OVERTON_API_KEY."
+                    ),
+                    "default": False,
+                },
                 "diagnostics": {
                     "type": "boolean",
                     "description": (
@@ -312,7 +338,9 @@ TOOLS = [
             "snippet. Also tells you what retrieval options are available for "
             "getting the full text.\n\n"
             "To explore the citation network: get_citations(doi) for papers that cite "
-            "this one, get_references(doi) for papers it cites."
+            "this one, get_references(doi) for papers it cites.\n\n"
+            "When Overton is configured the output ends with the paper's POLICY UPTAKE: "
+            "how many policy documents cite it, from where, with a few examples."
         ),
         inputSchema={
             "type": "object",
@@ -348,7 +376,11 @@ TOOLS = [
             "(e.g. only citations that discuss 'neural networks').\n\n"
             "Results include DOIs — pass them to batch_sections to survey structure, "
             "or fetch_fulltext to read specific papers.\n\n"
-            "Sorted by citation count (most-cited first) to surface influential work."
+            "Sorted by citation count (most-cited first) to surface influential work.\n\n"
+            "Scholarly citers only. When Overton is configured, each listed paper is "
+            "marked with how many policy documents cite it, and a footer summarises the "
+            "seed paper's own policy citations; search_policy(cites_doi=...) lists them "
+            "with the citing passage."
         ),
         inputSchema={
             "type": "object",
@@ -760,11 +792,106 @@ TOOLS = [
                     "type": "boolean", "default": False,
                     "description": (
                         "Also save the document to the Zotero library (as a 'document' item with "
-                        "its URL; PDFs are attached). Off by default."
+                        "its URL, or a 'report' item when Overton metadata is known; PDFs are "
+                        "attached). Off by default."
+                    ),
+                },
+                "policy_document_id": {
+                    "type": "string",
+                    "description": (
+                        "Overton id of the policy document this URL belongs to (from "
+                        "search_policy). Supplies its real title, issuing body and date."
                     ),
                 },
             },
             "required": ["url"],
+        },
+    ),
+    Tool(
+        name="search_policy",
+        description=(
+            "Search POLICY DOCUMENTS and trace how research is used in policy, via "
+            "Overton: ~35 million documents from governments, parliaments and "
+            "legislatures, regulators, central banks, intergovernmental bodies (OECD, "
+            "WHO, World Bank, IMF, UN agencies, EU institutions) and think tanks, in "
+            "many languages, with their reference lists mined for citations.\n\n"
+            "Complements the scholarly sources (search_papers, get_citations), which "
+            "do not index this grey literature or record citations from it. Four uses:\n"
+            "  • query='...' — find policy documents on a topic. Full-text search; "
+            "\"quoted phrases\", AND/OR/NOT and title:word work. Each hit shows the "
+            "matching passage with its page.\n"
+            "  • cites_doi='10.x/y' — POLICY UPTAKE of a paper: every policy document "
+            "citing it, with the sentence that cites it and the page. Use to show "
+            "real-world impact or how a finding has been used (or misused) by "
+            "government.\n"
+            "  • policy_document_id='...' — one document in detail, including the "
+            "SCHOLARLY WORKS IT CITES (DOIs, flagged ★ when already in Zotero) — the "
+            "evidence base behind a report. Follow them with get_paper/fetch_fulltext.\n"
+            "  • kind='articles' with query — scholarly papers that policy cites, with "
+            "their policy-citation counts (research with demonstrable policy reach).\n\n"
+            "Filters: country (Overton's names: 'UK', 'USA', 'Germany', 'EU' for EU "
+            "institutions, 'IGO' for intergovernmental bodies), source_type "
+            "('government', 'think tank', 'igo', 'other'), source (an Overton source "
+            "id from earlier results, e.g. 'adalovelace'), region ('EU27', 'OECD "
+            "members', 'G20', 'Europe'...), language (ISO 639-3, e.g. 'eng', 'fra'), "
+            "start_year/end_year.\n\n"
+            "FULL TEXT is not returned: read a document with fetch_document(url=..., "
+            "policy_document_id=...) using the URL shown. Passing policy_document_id "
+            "lets fetch_document title it correctly and, with save_to_zotero=true, "
+            "save it as a Zotero report (institution, date, place) rather than a bare "
+            "web document. Summaries shown are Overton's machine-generated "
+            "descriptions — check the document before relying on them."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Full-text search query."},
+                "cites_doi": {
+                    "type": "string",
+                    "description": "List the policy documents that cite this DOI.",
+                },
+                "policy_document_id": {
+                    "type": "string",
+                    "description": "Show one Overton document in full, with its references.",
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["documents", "articles"],
+                    "default": "documents",
+                    "description": (
+                        "'documents' (default) — policy documents. 'articles' — scholarly "
+                        "works cited by policy that match the query."
+                    ),
+                },
+                "country": {"type": "string", "description": "Publisher country, e.g. 'UK', 'USA', 'EU', 'IGO'."},
+                "source_type": {
+                    "type": "string",
+                    "description": "'government', 'think tank', 'igo' or 'other'.",
+                },
+                "source": {"type": "string", "description": "Overton source id, e.g. 'adalovelace'."},
+                "region": {"type": "string", "description": "Source region, e.g. 'EU27', 'OECD members', 'G20'."},
+                "language": {"type": "string", "description": "ISO 639-3 language code, e.g. 'eng'."},
+                "start_year": {"type": "integer", "description": "Published in or after this year."},
+                "end_year": {"type": "integer", "description": "Published in or before this year."},
+                "sort": {
+                    "type": "string",
+                    "enum": ["relevance", "date", "citations"],
+                    "description": (
+                        "Default: relevance for a query, newest first for cites_doi. "
+                        "'citations' applies to kind='articles' (most policy-cited first)."
+                    ),
+                },
+                "limit": {
+                    "type": "integer",
+                    "default": 10,
+                    "description": "Results to show (max 50; Overton pages hold 50).",
+                },
+                "page": {
+                    "type": "integer",
+                    "default": 1,
+                    "description": "Overton result page (50 per page) for going deeper.",
+                },
+            },
         },
     ),
     Tool(
@@ -1428,7 +1555,11 @@ TOOLS = [
 
 @server.list_tools()
 async def list_tools() -> list[Tool]:
-    return TOOLS
+    # search_policy needs a personal Overton key; hide it rather than offer a
+    # tool that can only fail.
+    if overton.available():
+        return TOOLS
+    return [t for t in TOOLS if t.name != "search_policy"]
 
 
 # ---------------------------------------------------------------------------
@@ -1458,6 +1589,8 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> Any:
             return await _handle_fetch_pdf(arguments)
         elif name == "fetch_document":
             return await _handle_fetch_document(arguments)
+        elif name == "search_policy":
+            return await _handle_search_policy(arguments)
         elif name == "search_and_read":
             return await _handle_search_and_read(arguments)
         elif name == "find_pdf_urls":
@@ -1981,6 +2114,8 @@ def _render_search_hit(i: int, r, current_year: int) -> str:
         text += f"    In book: {r.container_title}\n"
     if r.doi:
         text += f"    DOI: {r.doi}\n"
+    if r.policy_citations:
+        text += f"    Policy: cited by {r.policy_citations} policy document(s) (Overton)\n"
     text += f"    Sources: {', '.join(r.found_in)}\n"
     if r.semantic_similarity is not None:
         text += f"    Relevance: {r.semantic_similarity:.3f}\n"
@@ -2097,11 +2232,21 @@ async def _handle_search(args: dict) -> list[TextContent]:
         use_semantic = config.semantic_default_on
 
     diag: dict = {}
+    policy_task = None
+    if args.get("include_policy") and overton.available():
+        policy_task = asyncio.ensure_future(overton.search_documents(
+            query,
+            start_year=args.get("start_year"),
+            end_year=args.get("end_year"),
+        ))
     results = await _collect_search_results(args, diagnostics=diag)
+    policy_text = ""
+    if args.get("include_policy"):
+        policy_text = await _policy_section(policy_task, query, min(limit, 5))
 
     # ── Format output as RAG-friendly text ────────────────────────
     if not results:
-        text = f"No papers found for '{query}'."
+        text = f"No papers found for '{query}'." + policy_text
         if want_diagnostics:
             text += "\n" + _format_diagnostics(diag)
         return [TextContent(type="text", text=text)]
@@ -2184,6 +2329,22 @@ async def _handle_search(args: dict) -> list[TextContent]:
             ("EXTERNAL RESULTS (not in your library — deduplicated by DOI)", external),
         ]
 
+    # Policy citations for every shown paper: one Overton batch (two calls per
+    # 50 DOIs), skipped if it takes too long.
+    policy_note = ""
+    if overton.available() and args.get("policy_counts", True):
+        shown = [r for _, hits in sections for r in hits if r.doi]
+        counts = await overton.batch_counts([r.doi for r in shown])
+        if counts:
+            for r in shown:
+                r.policy_citations = counts.get(overton.normalize_doi(r.doi), 0)
+            cited = sum(1 for r in shown if r.policy_citations)
+            policy_note = (
+                f"Policy citations (Overton): {cited} of {len(shown)} papers with DOIs are cited "
+                "in policy documents — see search_policy(cites_doi=...).\n\n"
+            )
+    text += policy_note
+
     displayed: list = []
     for heading, hits in sections:
         text += f"{heading} — {len(hits)} shown\n"
@@ -2211,6 +2372,7 @@ async def _handle_search(args: dict) -> list[TextContent]:
             "papers jointly cite and are jointly cited with.\n"
         )
 
+    text += policy_text
     if want_diagnostics:
         text += _format_diagnostics(diag)
 
@@ -2225,6 +2387,11 @@ async def _handle_get_paper(args: dict) -> list[TextContent]:
     except ImportError:
         from academic_mcp.core import paper as core_paper
 
+    # Policy uptake runs alongside the metadata lookup (Overton is ~1-2 s).
+    uptake_task = (
+        asyncio.ensure_future(overton.uptake_line_or_none(identifier))
+        if overton.available() and "10." in identifier else None
+    )
     info = await core_paper.get_paper(identifier)
     doi = info.doi or identifier
 
@@ -2271,6 +2438,13 @@ async def _handle_get_paper(args: dict) -> list[TextContent]:
         text += "\nNo open access PDF URLs found.\n"
         if not info.is_oa:
             text += "Paper appears to be behind a paywall. Try with use_proxy=true.\n"
+
+    if uptake_task is None and info.doi and overton.available():
+        uptake_task = asyncio.ensure_future(overton.uptake_line_or_none(info.doi))
+    if uptake_task is not None:
+        uptake = await uptake_task
+        if uptake:
+            text += "\n" + uptake + "\n"
 
     return [TextContent(type="text", text=text)]
 
@@ -2398,8 +2572,11 @@ def _format_citation_results(
     return "\n".join(lines)
 
 
-def _format_citations_result(result) -> str:
-    """Format a core.citations.CitationsResult for LLM consumption."""
+def _format_citations_result(result, policy: dict[str, int] | None = None) -> str:
+    """Format a core.citations.CitationsResult for LLM consumption.
+
+    ``policy`` maps normalised DOIs to Overton policy-citation counts.
+    """
     from .core.types import CitationsResult  # local import to avoid top-level circular import
 
     if not result.items:
@@ -2430,6 +2607,9 @@ def _format_citations_result(result) -> str:
         lines.append(f"    Citations: {item.cited_by_count:,}")
         if item.doi:
             lines.append(f"    DOI: {item.doi}")
+            n = (policy or {}).get(overton.normalize_doi(item.doi))
+            if n:
+                lines.append(f"    Policy: cited by {n} policy document(s) (Overton)")
         if item.openalex_id:
             lines.append(f"    OpenAlex: {item.openalex_id}")
         if item.abstract:
@@ -2469,6 +2649,10 @@ async def _handle_get_citations(args: dict) -> list[TextContent]:
     except ImportError:
         from academic_mcp.core import citations as core_citations
 
+    uptake_task = (
+        asyncio.ensure_future(overton.uptake_line_or_none(doi))
+        if overton.available() and not keywords else None
+    )
     result = await core_citations.get_citations(
         doi,
         keywords=keywords,
@@ -2480,9 +2664,14 @@ async def _handle_get_citations(args: dict) -> list[TextContent]:
     )
     if result.error:
         return [TextContent(type="text", text=f"Error fetching citations for {doi}: {result.error}")]
-    text = _format_citations_result(result)
+    policy = await overton.batch_counts([i.doi for i in result.items if i.doi])
+    text = _format_citations_result(result, policy)
     if result.dropped:
         text += f"\n\n(Filtered out {result.dropped} result(s) matching exclude_dois.)"
+    if uptake_task is not None:
+        uptake = await uptake_task
+        if uptake:
+            text += "\n\n" + uptake
     return [TextContent(type="text", text=text)]
 
 
@@ -2511,7 +2700,8 @@ async def _handle_get_references(args: dict) -> list[TextContent]:
     )
     if result.error:
         return [TextContent(type="text", text=f"Error fetching references for {doi}: {result.error}")]
-    text = _format_citations_result(result)
+    policy = await overton.batch_counts([i.doi for i in result.items if i.doi])
+    text = _format_citations_result(result, policy)
     if result.dropped:
         text += f"\n\n(Filtered out {result.dropped} result(s) matching exclude_dois.)"
     return [TextContent(type="text", text=text)]
@@ -2982,6 +3172,7 @@ async def _handle_fetch_document(args: dict) -> list[TextContent] | CallToolResu
         use_proxy=bool(args.get("use_proxy", False)),
         refresh=bool(args.get("refresh", False)),
         save=bool(args.get("save_to_zotero", False)),
+        policy_document_id=(args.get("policy_document_id") or "").strip() or None,
     )
     if result.error:
         lines = [result.error]
@@ -3015,6 +3206,10 @@ async def _handle_fetch_document(args: dict) -> list[TextContent] | CallToolResu
         header.append(f"Redirected to: {meta['final_url']}")
     header.append("Type: " + " · ".join(detail) + (" (cached)" if result.from_cache else ""))
     header.append(f"Reference for search_in_article: ref=\"{key}\"")
+    policy = meta.get("overton") or {}
+    if policy:
+        issued = ", ".join(p for p in (policy.get("institution"), policy.get("place"), policy.get("date")) if p)
+        header.append(f"Policy document: {issued} (Overton {policy.get('id')})")
     for warning in meta.get("content_warnings") or []:
         header.append(f"⚠ {warning}")
     header.append("──────────────\n\n")
@@ -3052,6 +3247,260 @@ async def _handle_fetch_document(args: dict) -> list[TextContent] | CallToolResu
         tail.append("\n" + result.zotero)
     text = "\n".join(header) + body + ("\n".join(tail) if tail else "")
     return [TextContent(type="text", text=text)]
+
+
+# ---------------------------------------------------------------------------
+# Overton: policy documents
+# ---------------------------------------------------------------------------
+
+def _clip(text: str, n: int) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= n else text[: n - 1].rsplit(" ", 1)[0] + "…"
+
+
+def _policy_origin(d: "overton.PolicyDocument") -> str:
+    kind = d.source_type + (f"/{d.subtype}" if d.subtype else "")
+    where = ", ".join(p for p in (d.state, d.country) if p)
+    head = d.source_title or d.source_id or "?"
+    meta = ", ".join(p for p in (kind, where) if p)
+    if meta:
+        head += f" ({meta})"
+    parts = [head]
+    if d.published_on:
+        parts.append(d.published_on)
+    if d.series and d.series != "Publication":
+        parts.append(d.series)
+    return " · ".join(parts)
+
+
+def _format_policy_document(
+    i: int, d: "overton.PolicyDocument", *, cites_doi: str | None = None, compact: bool = False,
+) -> list[str]:
+    title = d.title
+    if d.translated_title and d.translated_title.lower() != d.title.lower():
+        title += f"  [English: {d.translated_title}]"
+    lines = [f"[{i}] {title}", f"    {_policy_origin(d)}"]
+    if d.authors and not (d.authors_are_organizations and d.authors == [d.source_title]):
+        lines.append(f"    Authors: {', '.join(d.authors[:5])}" + (" …" if len(d.authors) > 5 else ""))
+    if cites_doi:
+        want = overton.normalize_doi(cites_doi)
+        shown = 0
+        for m in d.mentions:
+            if m.doi and overton.normalize_doi(m.doi) != want:
+                continue
+            for ctx, page in m.contexts[:2]:
+                lines.append(f"    Cites it{f' (p. {page})' if page else ''}: “{_clip(ctx, 400)}”")
+                shown += 1
+            if not m.contexts and m.text:
+                lines.append(f"    Reference{f' (p. {m.page})' if m.page else ''}: {_clip(m.text, 250)}")
+                shown += 1
+        if not shown:
+            lines.append("    (cites it; Overton gives no citing passage)")
+    else:
+        for m in [m for m in d.mentions if m.text and not m.doi][: 1 if compact else 2]:
+            lines.append(f"    Match{f' (p. {m.page})' if m.page else ''}: “{_clip(m.text, 260)}”")
+    if d.description and not compact:
+        lines.append(f"    Summary (Overton, machine-generated): {_clip(d.description, 320)}")
+    stats = []
+    if d.citation_count:
+        stats.append(f"cited by {d.citation_count} other policy document(s)")
+    if d.pdf_count > 1:
+        stats.append(f"{d.pdf_count} PDFs")
+    if stats:
+        lines.append(f"    {'; '.join(stats)}")
+    if d.read_url:
+        lines.append(
+            f"    → fetch_document(url=\"{d.read_url}\", policy_document_id=\"{d.policy_document_id}\")"
+        )
+    else:
+        lines.append(f"    Overton id: {d.policy_document_id}")
+    lines.append("")
+    return lines
+
+
+async def _policy_section(task, query: str, n: int) -> str:
+    """The POLICY DOCUMENTS block appended to search_papers."""
+    head = "\n" + "─" * 60 + "\nPOLICY DOCUMENTS (Overton — government, IGO, think tank)"
+    if task is None:
+        return head + "\n    (Overton is not configured: set OVERTON_API_KEY)\n"
+    try:
+        found = await task
+    except overton.OvertonError as e:
+        return head + f"\n    (unavailable: {e})\n"
+    except Exception as e:
+        logger.warning("Overton search for search_papers failed: %s", overton.redact(str(e)))
+        return head + "\n    (unavailable)\n"
+    if not found.documents:
+        return head + " — none matched\n"
+    lines = [head + f" — {min(n, len(found.documents))} of {found.total:,} shown", "─" * 60, ""]
+    for i, d in enumerate(found.documents[:n]):
+        lines += _format_policy_document(i, d, compact=True)
+    lines.append(
+        f"More, with country and source-type filters: search_policy(query={json.dumps(query)})"
+    )
+    return "\n".join(lines) + "\n"
+
+
+async def _policy_zotero_index() -> dict:
+    try:
+        return await zotero.get_doi_index()
+    except Exception:
+        return {}
+
+
+async def _format_policy_detail(d: "overton.PolicyDocument") -> str:
+    lines = [ln for ln in _format_policy_document(0, d)[:-1]
+             if not ln.startswith("    Summary (Overton")]  # shown in full below
+    lines[0] = lines[0].replace("[0] ", "", 1)
+    lines.append(f"    Overton id: {d.policy_document_id}")
+    if d.overton_url:
+        lines.append(f"    Overton page: {d.overton_url}")
+    if d.topics:
+        lines.append(f"    Topics: {', '.join(d.topics[:10])}")
+    if d.languages:
+        lines.append(f"    Languages: {', '.join(d.languages)}")
+    if d.description:
+        lines.append(f"\nSummary (Overton, machine-generated):\n{d.description}")
+    if d.scholarly_refs:
+        zot_index = await _policy_zotero_index()
+        held = [r for r in d.scholarly_refs if zotero._normalize_doi(r.doi) in zot_index]
+        lines.append(
+            f"\nSCHOLARLY WORKS IT CITES — {len(d.scholarly_refs)}"
+            + (f" ({len(held)} already in your Zotero library, marked ★)" if held else "")
+        )
+        for r in d.scholarly_refs:
+            mark = "★ " if zotero._normalize_doi(r.doi) in zot_index else ""
+            venue = f" — {r.journal}" if r.journal else (f" — {r.publisher}" if r.publisher else "")
+            lines.append(f"  {mark}{r.title or '(untitled)'}{venue}  DOI: {r.doi}")
+        sample = [r.doi for r in d.scholarly_refs if zotero._normalize_doi(r.doi) not in zot_index][:10]
+        if sample:
+            lines.append(
+                f"→ batch_sections(dois={json.dumps(sample)}) to survey them, or "
+                "zotero_save_items to keep them"
+            )
+    else:
+        lines.append("\nOverton found no scholarly references (with DOIs) in this document.")
+    if d.policy_refs:
+        lines.append(f"\nPOLICY DOCUMENTS IT CITES — {len(d.policy_refs)}")
+        for r in d.policy_refs[:25]:
+            lines.append(
+                f"  {r.get('title') or '(untitled)'}  "
+                f"→ search_policy(policy_document_id=\"{r.get('overton_id')}\")"
+            )
+        if len(d.policy_refs) > 25:
+            lines.append(f"  … {len(d.policy_refs) - 25} more")
+    if d.citation_count:
+        lines.append(f"\nCited by {d.citation_count} other policy document(s) in Overton.")
+    return "\n".join(lines)
+
+
+def _format_policy_article(i: int, a: "overton.PolicyArticle", zot_index) -> list[str]:
+    lines = [f"[{i}] {a.title}"]
+    if zotero._normalize_doi(a.doi) in zot_index:
+        lines.append("    ★ IN ZOTERO")
+    if a.authors:
+        lines.append(f"    Authors: {', '.join(a.authors[:4])}" + (" …" if len(a.authors) > 4 else ""))
+    lines.append(f"    {a.journal or '?'} · {a.year or '?'} · DOI: {a.doi}")
+    lines.append(
+        f"    Cited by {a.policy_citations} policy document(s)"
+        + (f", most recently {a.last_cited}" if a.last_cited else "")
+    )
+    for d in a.cited_by[:3]:
+        lines.append(
+            f"      • {_clip(d.title, 100)} — {d.source_title or '?'} "
+            f"({d.country or '?'}, {d.published_on[:4] or '?'})"
+        )
+    lines.append(f"    → search_policy(cites_doi=\"{a.doi}\") for the citing passages")
+    lines.append("")
+    return lines
+
+
+async def _handle_search_policy(args: dict) -> list[TextContent] | CallToolResult:
+    if not overton.available():
+        return _error_result("search_policy needs an Overton API key (OVERTON_API_KEY).")
+    query = (args.get("query") or "").strip() or None
+    cites_doi = (args.get("cites_doi") or "").strip() or None
+    doc_id = (args.get("policy_document_id") or "").strip() or None
+    kind = args.get("kind") or "documents"
+    limit = max(1, min(int(args.get("limit") or 10), 50))
+    page = max(1, int(args.get("page") or 1))
+    sort = args.get("sort") or None
+
+    try:
+        if doc_id:
+            d = await overton.get_document(doc_id)
+            if d is None:
+                return _error_result(f"No Overton document with id {doc_id}.")
+            return [TextContent(type="text", text=await _format_policy_detail(d))]
+
+        if kind == "articles":
+            if not query:
+                return _error_result("kind='articles' needs a query (for one DOI use cites_doi).")
+            found = await overton.search_articles(query, sort=sort, page=page)
+            if not found.articles:
+                return [TextContent(type="text", text=f"Overton: no policy-cited articles — {found.description}.")]
+            zot_index = await _policy_zotero_index()
+            lines = [
+                f"Scholarly works cited in policy — {found.description}",
+                f"Showing {min(limit, len(found.articles))} of {found.total:,} "
+                f"(page {found.page} of {found.pages})",
+                "=" * 60, "",
+            ]
+            for i, a in enumerate(found.articles[:limit]):
+                lines += _format_policy_article(i, a, zot_index)
+            return [TextContent(type="text", text="\n".join(lines))]
+
+        if not query and not cites_doi:
+            return _error_result("Give query, cites_doi or policy_document_id.")
+        if sort == "citations":
+            sort = None
+        found = await overton.search_documents(
+            query,
+            cites_doi=cites_doi,
+            country=args.get("country"),
+            source_type=args.get("source_type"),
+            source=args.get("source"),
+            region=args.get("region"),
+            language=args.get("language"),
+            start_year=args.get("start_year"),
+            end_year=args.get("end_year"),
+            sort=sort,
+            page=page,
+        )
+    except overton.OvertonError as e:
+        return _error_result(str(e))
+
+    if not found.documents:
+        msg = f"Overton: no policy documents — {found.description or 'nothing matched'}."
+        if cites_doi:
+            msg += (
+                " Overton only records citations it can match to this DOI in a document's "
+                "references, so an absence is not proof the work was never used in policy."
+            )
+        return [TextContent(type="text", text=msg)]
+
+    lines = [
+        f"Overton — {found.description}",
+        f"Showing {min(limit, len(found.documents))} of {found.total:,} "
+        f"(page {found.page} of {found.pages})",
+        "=" * 60, "",
+    ]
+    for i, d in enumerate(found.documents[:limit]):
+        lines += _format_policy_document(i, d, cites_doi=cites_doi)
+    lines.append("─" * 60)
+    if found.pages > found.page:
+        lines.append(f"More: the same call with page={found.page + 1} (50 per page).")
+    if cites_doi:
+        countries: dict[str, int] = {}
+        for d in found.documents:
+            countries[d.country or "?"] = countries.get(d.country or "?", 0) + 1
+        lines.append("This page by country: " + ", ".join(
+            f"{c} {n}" for c, n in sorted(countries.items(), key=lambda kv: -kv[1])))
+    lines.append(
+        "A document's details and the scholarly works it cites: "
+        "search_policy(policy_document_id=...)."
+    )
+    return [TextContent(type="text", text="\n".join(lines))]
 
 
 async def _handle_search_and_read(args: dict) -> list[TextContent]:

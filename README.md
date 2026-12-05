@@ -22,6 +22,7 @@ An MCP server that searches academic papers, fetches full text, and returns cont
 │  │     mode: full | sections | preview | section | range         │
 │  │     source: auto | html                                       │
 │  ├── fetch_document      (any PDF/Word/PPT/Excel URL → Markdown)  │
+│  ├── search_policy       (Overton: policy docs + policy uptake)  │
 │  ├── search_in_article   (BM25 search + dispersion heatmap)      │
 │  ├── search_in_corpus    (ranked passages across many cached PDFs)│
 │  ├── search_and_read     (combined search → full text)           │
@@ -126,6 +127,58 @@ attached, tagged `fetched-document`), skipping URLs already in the library.
 Office conversion needs the `documents` extra (`uv sync --extra documents`;
 included in the Docker image). `DOCUMENT_MAX_BYTES` caps downloads (default
 150 MB).
+
+## Policy documents and policy uptake (Overton)
+
+With `OVERTON_API_KEY` set, the server uses [Overton](https://www.overton.io):
+about 35 million policy documents from governments, parliaments, regulators,
+central banks, intergovernmental bodies (OECD, WHO, World Bank, UN, EU) and
+think tanks, with their reference lists mined for citations of research. The
+scholarly sources don't cover this grey literature, and they don't record
+citations from it, so Overton adds two things: policy documents themselves, and
+the links between policy and research.
+
+- **`search_policy`** — `query` searches the documents' full text (with
+  `"phrases"`, `AND/OR/NOT` and `title:`) and shows each match with its page. It
+  can filter by `country` (Overton's names: `UK`, `USA`, `EU`, `IGO`, …),
+  `source_type` (`government`, `think tank`, `igo`, `other`), `source`,
+  `region`, `language` and years. `cites_doi` lists every policy document
+  citing a paper, with the sentence that cites it and the page.
+  `policy_document_id` shows one document with the **scholarly works it cites**,
+  marking those already in Zotero. `kind='articles'` searches the research that
+  policy cites, ranked by policy citations.
+- **`get_paper` / `get_citations`** end with a *policy uptake* line for DOIs:
+  how many policy documents cite the work, from which countries, and a few
+  examples. The lookup runs alongside the scholarly lookups and is dropped
+  silently if Overton is slow or failing.
+- **Policy-citation markers on result lists.** Each paper shown by
+  `search_papers`, `get_citations` and `get_references` gets a line such as
+  *Policy: cited by 45 policy document(s)*. All the DOIs on a page go through
+  one batch: Overton's `generate_id_set.php` turns up to 50 DOIs into a set id,
+  then one `articles.php?dois=set:…` call returns them all. That is two calls
+  per 50 papers, about 4 s. Every DOI's answer is cached, including "not
+  cited", so a later `get_paper` on any of those papers makes no call. If the
+  batch takes more than 6 s the markers are left off; the lookup finishes in
+  the background and fills the cache anyway. `policy_counts=false` turns this
+  off in `search_papers`.
+- **`search_papers(include_policy=true)`** adds a separate *POLICY DOCUMENTS*
+  list after the papers. Policy documents are kept out of the paper ranking,
+  since most have no DOI and they aren't the same kind of source.
+- **`fetch_document(url, policy_document_id=...)`** reads the PDF (Overton
+  doesn't serve full text). The Overton record supplies the real title, the
+  issuing body and the date. It is applied only when the URL is on the same
+  site as the document. With `save_to_zotero=true` the document is saved as a
+  Zotero **report** with institution, date, place and `Overton: <id>` in Extra,
+  instead of as a bare `document`. URLs from a recent `search_policy` are
+  recognised without the id.
+
+Overton allows one call a second per key and blocks keys that keep exceeding
+that. All calls go through one lock that spaces them at least 1.1 s apart. A
+429 response gets a single 5-second back-off. Answers are cached for six hours,
+so `get_paper`, then `get_citations`, then `search_policy` on the same DOI
+costs one call. The key is personal (in the Overton app, use Export →
+"Generate API call") and is redacted from all output and logs. When no key is
+set, `search_policy` is hidden from the tool list.
 
 ## Key Design Decisions
 
@@ -262,6 +315,7 @@ These are only relevant when running `--transport sse`. Ignored in stdio mode.
 | Variable | Default | Description |
 |---|---|---|
 | `CORE_API_KEY` | *(empty)* | CORE.ac.uk API key — free, register at [core.ac.uk/services/api](https://core.ac.uk/services/api). Rate: 5 req/10s (free tier). 300M+ records, 40M+ full-text PDFs. |
+| `OVERTON_API_KEY` | *(empty)* | Personal [Overton](https://www.overton.io) API key. Enables `search_policy`, policy-uptake lines in `get_paper`/`get_citations`, and `include_policy` in `search_papers`. 1 call/second. |
 | `SERPER_API_KEY` | *(empty)* | [Serper.dev](https://serper.dev) key — Google results. 2,500 free queries, then ~$1/1K. |
 | `BRAVE_SEARCH_API_KEY` | *(empty)* | Brave Search API key — own index. $5/mo free credits (~1K queries). |
 
