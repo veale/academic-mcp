@@ -921,9 +921,14 @@ TOOLS = [
                      "PDFs for the configured Zotero library without duplicate parents. Returns immediately. "
                      "When needs_login/needs_review, tell the user to visit the iMac; resume only after they "
                      "finish. content_ready means fetch_fulltext can read it; Zotero saving is separate. "
-                     "Actions: request (doi/url), status (optional id), resume/cancel (id)."),
+                     "Actions: request (doi/url), status (optional id), resume/cancel (id).\n\n"
+                     "action='handoff' (doi, optional url) instead asks the USER to save the article with "
+                     "Zotero Connector in their own signed-in browser: it returns a link and steps to show "
+                     "them. Their save syncs straight to their Zotero. Call handoff again with the same DOI "
+                     "once they have saved it: state 'ready' means fetch_fulltext can now read it; "
+                     "'waiting'/'syncing' means not yet. Prefer handoff when the user is at their computer."),
         inputSchema={"type": "object", "properties": {
-            "action": {"type": "string", "enum": ["request", "status", "resume", "cancel"], "default": "status"},
+            "action": {"type": "string", "enum": ["request", "status", "resume", "cancel", "handoff"], "default": "status"},
             "doi": {"type": "string"}, "url": {"type": "string"}, "id": {"type": "string"}
         }},
         annotations={"readOnlyHint": False, "destructiveHint": False},
@@ -1473,6 +1478,9 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> Any:
                 result = await browser_acquisition.request_acquisition(arguments.get("doi"), arguments.get("url"))
             elif action == "status":
                 result = await browser_acquisition.status(arguments.get("id"))
+            elif action == "handoff":
+                from . import desktop_handoff
+                result = await desktop_handoff.handoff(arguments.get("doi"), arguments.get("url"))
             elif action in {"resume", "cancel"}:
                 if not arguments.get("id"):
                     raise ValueError("Job id is required")

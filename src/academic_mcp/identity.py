@@ -119,6 +119,16 @@ def _guess_found_title(text: str, pdf_title: str = "") -> str:
     return ""
 
 
+# Registrants whose DOIs name preprints or repository deposits, which are
+# other versions of a published work rather than different works.
+_PREPRINT_DOI = re.compile(
+    r"^10\.(?:312\d\d|17605|2139|5281|48550|1101|21203|20944|36227|26434|22541|6084)/", re.I)
+
+
+def is_preprint_doi(doi: str) -> bool:
+    return bool(_PREPRINT_DOI.match((doi or "").strip()))
+
+
 def check_identity(
     text: str,
     expected_title: str | None,
@@ -156,7 +166,18 @@ def check_identity(
                 declared.extend(re.findall(r"10\.\d{4,9}/[^\s<>\"]+", line, re.I))
         identifiers = {normalise(value) for value in declared if value}
         if len(identifiers) == 1 and normalise(expected_doi) not in identifiers:
-            return IdentityCheck(MISMATCH, f"document declares a different DOI: {next(iter(identifiers))}", expected_title, found)
+            other = next(iter(identifiers))
+            if is_preprint_doi(other) and not is_preprint_doi(expected_doi):
+                # Green-OA copies (OSF, SSRN, Zenodo...) print their own DOI.
+                # With matching title and authors this is another version
+                # of the work: usable, but never a verified copy.
+                by_title = check_identity(text, expected_title, expected_authors, pdf_title=pdf_title,
+                                          page_title=page_title, html=html)
+                if by_title.status in (PASS, UNCERTAIN):
+                    return IdentityCheck(
+                        UNCERTAIN, f"another version of the work: document declares preprint/repository DOI {other}",
+                        expected_title, found)
+            return IdentityCheck(MISMATCH, f"document declares a different DOI: {other}", expected_title, found)
     title_tokens = _tokens(_fold(expected_title))
     if len(title_tokens) < 2:
         return IdentityCheck(NOT_CHECKABLE, "no distinctive expected title", expected_title, found)

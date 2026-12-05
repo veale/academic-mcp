@@ -2066,4 +2066,10 @@ async def fetch_article(
                 ]
             except Exception as exc:
                 logger.warning("Could not queue desktop browser acquisition: %s", exc)
+    if result.error and not result.source and _is_real_doi(result.doi):
+        result.failure_hints = list(result.failure_hints) + [
+            f"\nIf the user is at their computer, browser_acquisition(action='handoff', doi='{result.doi}') "
+            "gives them a link to save it with Zotero Connector in their own browser; once synced it "
+            "is readable here.\n"
+        ]
     return result

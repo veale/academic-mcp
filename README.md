@@ -935,6 +935,29 @@ for cr, oa in tests:
 "
 ```
 
+## Saving through the user's own browser (handoff)
+
+When no source can supply an article, `browser_acquisition(action="handoff", doi=...)`
+asks the user to save it themselves with Zotero Connector, in the browser where
+they are already signed in through their institution. Their save syncs straight
+to their Zotero desktop. Calling the handoff again with the same DOI reads the
+synced PDF back through the Web API (WebDAV for personal libraries), checks its
+identity, and caches it so `fetch_fulltext` can read it. States: `waiting`
+(not saved yet), `syncing` (item there, file still uploading), `ready`,
+`mismatch` (the saved PDF is a different work; it is not used).
+
+The server never writes to the library here. If the item already exists without
+a PDF, the steps tell the user to attach the PDF to it instead of using
+Connector, which would create a duplicate. Set `LIBRARY_PROXY_URL` to an
+EZproxy-style prefix (for example `https://libproxy.example.ac.uk/login?`) to
+include a link through the library proxy.
+
+An assistant whose browser runs in the user's own profile (Claude in Chrome,
+ChatGPT Atlas in logged-in agent mode) may open the link for them, but
+Connector's save is a toolbar action that such tools may not be able to
+trigger, so the user clicks it. Cloud browsers (ChatGPT agent mode) have neither
+the user's sign-in nor Connector and should not be used.
+
 ## Ex Libris Primo (Institutional Catalogue)
 
 If your institution runs Ex Libris Primo, the server can query it as an additional search source. Primo results are deduplicated against Semantic Scholar and OpenAlex results by DOI. When a paper is only available via your institution's link resolver, the resolver URL is shown directly in the result instead of the generic "may need proxy" message.
