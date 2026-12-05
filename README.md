@@ -294,7 +294,7 @@ cp .env.example .env
 | `GOST_PROXY_URL` | *(empty)* | SOCKS5/HTTP proxy for institutional access |
 | `USE_STEALTH_BROWSER` | `true` | Enable Scrapling-based fetching |
 | `SCRAPLING_MCP_URL` | *(empty)* | Remote Scrapling Streamable HTTP endpoint (`/mcp`) |
-| `SCRAPLING_MCP_AUTH_TOKEN` | *(empty)* | Shared bearer credential for the internal Scrapling connection |
+| `SCRAPLING_MCP_AUTH_TOKEN` | *(empty)* | Shared bearer credential for the internal Scrapling connection. Every Scrapling connection is opened by `scrapling_client.py`, which sends it; a test fails if any module opens its own. |
 | `PDF_CACHE_DIR` | `~/.cache/academic-mcp/pdfs` | Where to cache downloaded PDFs |
 | `PDF_CACHE_MAX_BYTES` | `2147483648` (2 GB) | Max cache size before LRU eviction kicks in |
 | `MAX_CONTEXT_LENGTH` | `100000` | Max characters returned to the LLM |
@@ -315,6 +315,7 @@ These are only relevant when running `--transport sse`. Ignored in stdio mode.
 | Variable | Default | Description |
 |---|---|---|
 | `CORE_API_KEY` | *(empty)* | CORE.ac.uk API key — free, register at [core.ac.uk/services/api](https://core.ac.uk/services/api). Rate: 5 req/10s (free tier). 300M+ records, 40M+ full-text PDFs. |
+| `HEINONLINE_ENABLED` | `true` | Use HeinOnline (via `GOST_PROXY_URL`) for law searches and law-review PDFs. |
 | `OVERTON_API_KEY` | *(empty)* | Personal [Overton](https://www.overton.io) API key. Enables `search_policy`, policy-uptake lines in `get_paper`/`get_citations`, and `include_policy` in `search_papers`. 1 call/second. |
 | `SERPER_API_KEY` | *(empty)* | [Serper.dev](https://serper.dev) key — Google results. 2,500 free queries, then ~$1/1K. |
 | `BRAVE_SEARCH_API_KEY` | *(empty)* | Brave Search API key — own index. $5/mo free credits (~1K queries). |
@@ -858,22 +859,54 @@ A convenience wrapper `_looks_like_law_review_by_venue(venue_string)` is also av
 
 ### Search: `domain_hint="law"`
 
-Before attempting any PDF fetch, `search_papers(domain_hint="law")` runs a dedicated Primo search constrained to law journals (`jtitle,contains,law` + `jtitle,contains,legal`). This surfaces HeinOnline and Lexis content not indexed by Semantic Scholar or OpenAlex. See the [Primo section](#ex-libris-primo-institutional-catalogue) for full details.
+Most law reviews have no DOI, so they sink in general rankings and can't be
+followed through the citation tools by DOI. `search_papers(domain_hint="law")`
+adds four law-specific sources to the usual ones. They run only for law
+searches, because elsewhere they aren't relevant and HeinOnline is slow.
+
+| Source | What it adds | Typical time |
+|---|---|---|
+| **OpenAlex, Law subfield** (`openalex_law`) | A second OpenAlex query restricted to `primary_topic.subfield.id:3308`. OpenAlex holds most law reviews (741 sources named "law review"), usually without DOIs. | ~1 s |
+| **HeinOnline** (`heinonline`) | The Law Journal Library, searched through the institutional proxy. Results carry the Bluebook cite (e.g. *40 Indus. L.J. 405 (2011)*). Needs `GOST_PROXY_URL`; `HEINONLINE_ENABLED=false` turns it off. | ~7–10 s |
+| **Primo, law journals** (`primo_law`) | The library catalogue constrained to journal titles containing "law"/"legal" (`addtitle`, where Primo VE indexes the journal title). | ~2–5 s |
+| **CORE, law-school repositories** (`core_law`) | CORE's OAI-PMH harvest of Digital Commons and other law-school repositories, usually with an open PDF. CORE now rejects repository and full-text field filters, so this filters on `publisher:"law"` or `"legal"`. Needs `CORE_API_KEY`. | <1 s |
+
+Hits without a DOI show their OpenAlex id. `get_citations`, `get_references`
+and `get_citation_tree` accept `openalex_id` alone, so DOI-less law reviews can
+be followed through the citation graph. OpenAlex lacks the reference lists of
+many of them, so expect thin counts.
+
+Same-title articles are common in law: Fredman (Indus. L.J.) and Sales
+(Jud. Rev.) both published "The Public Sector Equality Duty" in 2011. So
+records matched only by title are merged only when their years agree (within
+one) and their first authors' surnames match. Titles of three or four words
+merge only on title, year and author together.
+
+### HeinOnline
+
+HeinOnline recognises the institution by IP address, so requests sent through
+`GOST_PROXY_URL` are signed in. Plain HTTP is enough (`heinonline.py`): the
+client follows the "Secure Request and Redirect" script hop that sets the
+session cookies, then the `PrintRequest` → `PDFsearchable` redirect to the PDF.
+In testing, a 20-result search took ~7 s and a 68-page PDF ~2 s. The earlier
+headless-browser flow never completed: it didn't send the Scrapling token, and
+a browser navigation that turns into a download hangs.
+
+- **Reading:** `fetch_fulltext(url="<HeinOnline article URL>")` downloads that
+  article's PDF. When a DOI fetch for a law-review venue fails, the article is
+  looked up on HeinOnline by title and downloaded only if the title matches
+  closely.
+- **Limits:** one search page per law search and one PDF per article read,
+  which is what a reader would do by hand. HeinOnline's licence forbids
+  systematic downloading, so nothing crawls or batches.
 
 ### Fetch: tiered law review retrieval
 
 When `fetch_fulltext` fails through the normal pipeline and the venue is detected as a law review, these additional tiers fire:
 
-1. **CORE** — searches Digital Commons / bepress institutional repositories by exact quoted title. Most US law schools host their reviews on Digital Commons, which CORE indexes via OAI-PMH.
+1. **CORE** — searches Digital Commons / bepress institutional repositories by exact quoted title.
 2. **Web search** — targeted query (`"title" "venue" filetype:pdf`) biased toward law school repositories and law review sites.
-3. **HeinOnline via Scrapling** — persistent browser session using your institutional proxy:
-   - `open_session` with Cloudflare solving
-   - Search HeinOnline for the article title
-   - Navigate to the article page → "Download PDF"
-   - Follow meta-refresh staging page to the PDF URL
-   - Download via proxied HTTP
-
-   Requires both `GOST_PROXY_URL` and `SCRAPLING_MCP_URL`.
+3. **HeinOnline** — title search and PDF download through the institutional proxy, as above.
 
 ```bash
 # Test law review detection
@@ -1041,7 +1074,7 @@ search_papers(query="...", source="primo")
 
 Pass `domain_hint="law"` to trigger a dedicated Primo search constrained to law reviews and legal journals. This runs **in addition to** the normal Primo search and targets HeinOnline, Lexis, and Gale-indexed content that is not covered by Semantic Scholar or OpenAlex.
 
-The law review search runs two Primo queries — `jtitle,contains,law` and `jtitle,contains,legal` — deduplicates results by DOI, and merges them with the main result list. Law review results are annotated in the output:
+The law review search runs two Primo queries — `addtitle,contains,law` and `addtitle,contains,legal` — deduplicates results by DOI, and merges them with the main result list. Law review results are annotated in the output:
 
 ```
 Venue: Harvard Law Review  [law review — via Primo/HeinOnline]

@@ -93,6 +93,8 @@ class SearchHit(BaseModel):
     primo_proxy_url: str | None = None
     primo_oa_url: str | None = None
     scite: ScitePayload | None = None
+    # OpenAlex work id ("W…"): the handle for citation tools when there is no DOI.
+    openalex_id: str | None = None
     # Policy documents citing this work (Overton); None when not looked up.
     policy_citations: int | None = None
 

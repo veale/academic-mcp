@@ -1,0 +1,277 @@
+"""Law search: OpenAlex Law subfield, CORE law repositories, OpenAlex-id follow-up,
+and the venue filter (OpenAlex rejects the old host_venue filter)."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import httpx
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+
+from academic_mcp import apis, core_api  # noqa: E402
+from academic_mcp.config import config  # noqa: E402
+from academic_mcp.core import search as core_search  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def no_cache(monkeypatch):
+    monkeypatch.setattr(config, "search_cache_ttl", 0)
+
+
+# ── OpenAlex filters ─────────────────────────────────────────────────────
+
+async def test_venue_resolves_to_source_id_and_subfield_filters(monkeypatch):
+    calls: list[tuple[str, dict]] = []
+
+    async def fake(client, method, url, params=None, **kw):
+        calls.append((url, dict(params or {})))
+        body = ({"results": [{"id": "https://openalex.org/S117766065", "display_name": "Harvard Law Review"}]}
+                if url.endswith("/sources") else {"results": []})
+        return httpx.Response(200, json=body, request=httpx.Request(method, url))
+
+    monkeypatch.setattr(apis, "_request_with_retry", fake)
+    await apis.openalex_search("privacy", venue="Harvard Law Review",
+                               subfield=apis.OPENALEX_LAW_SUBFIELD, start_year=2015)
+    assert calls[0][0].endswith("/sources") and calls[0][1]["search"] == "Harvard Law Review"
+    filt = calls[1][1]["filter"]
+    assert "host_venue" not in filt
+    assert filt == ("publication_year:2015-,primary_location.source.id:S117766065,"
+                    "primary_topic.subfield.id:3308")
+
+
+async def test_unknown_venue_is_dropped_not_fatal(monkeypatch):
+    calls: list[dict] = []
+
+    async def fake(client, method, url, params=None, **kw):
+        calls.append(dict(params or {}))
+        return httpx.Response(200, json={"results": []}, request=httpx.Request(method, url))
+
+    monkeypatch.setattr(apis, "_request_with_retry", fake)
+    await apis.openalex_search("privacy", venue="No Such Journal")
+    assert "filter" not in calls[1]
+
+
+# ── CORE law search ──────────────────────────────────────────────────────
+
+class FakeCore:
+    def __init__(self, works):
+        self.works, self.params = works, None
+
+    async def get(self, url, headers=None, params=None, timeout=None):
+        self.params = params
+        return httpx.Response(200, json={"results": self.works}, request=httpx.Request("GET", url))
+
+
+async def test_core_law_query_and_dedupe(monkeypatch):
+    monkeypatch.setattr(config, "core_api_key", "k")
+    copy = {"title": "Qualified Immunity and Constitutional Stagnation", "yearPublished": 2019,
+            "publisher": "Michigan Law Review", "authors": [{"name": "A. Author"}],
+            "links": [{"type": "display", "url": "https://core.ac.uk/works/1"}]}
+    best = {**copy, "doi": "10.36644/mlr.117.7.qualified", "downloadUrl": "https://core.ac.uk/download/2.pdf"}
+    other = {"title": "Reforming Qualified-Immunity Appeals", "yearPublished": 2022,
+             "publisher": "University of Missouri School of Law", "downloadUrl": "https://core.ac.uk/download/3.pdf"}
+    client = FakeCore([copy, best, {**copy, "title": "qualified immunity and constitutional  stagnation"}, other])
+    out = await core_api.search_core_law('"qualified immunity"', limit=5, start_year=2018,
+                                         end_year=2022, client=client)
+    q = client.params["q"]
+    assert q == ('(qualified immunity) AND (publisher:"law" OR publisher:"legal") '
+                 'AND yearPublished>=2018 AND yearPublished<=2022')
+    assert [r["title"] for r in out] == [copy["title"], other["title"]]
+    assert out[0]["doi"] == best["doi"] and out[0]["url"] == best["downloadUrl"]
+    assert out[0]["authors"] == ["A. Author"] and out[0]["year"] == "2019"
+
+
+async def test_core_law_needs_key(monkeypatch):
+    monkeypatch.setattr(config, "core_api_key", "")
+    assert await core_api.search_core_law("x") == []
+
+
+# ── pipeline ─────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def stub_sources(monkeypatch):
+    from academic_mcp import lexical_index, zotero
+    from academic_mcp.core import background
+
+    for k, v in {"semantic_default_on": False, "prewarm_enabled": False, "reranker_primary": "none",
+                 "reranker_fallback": "none", "primo_domain": "", "primo_vid": "",
+                 "core_api_key": "k"}.items():
+        monkeypatch.setattr(config, k, v)
+    monkeypatch.setattr(lexical_index, "available", lambda: False)
+    monkeypatch.setattr(background, "prewarm_articles", lambda hits: None)
+
+    async def _none(*a, **kw):
+        return []
+
+    async def _empty_index():
+        return {}
+
+    async def _no_s2(*a, **kw):
+        return {"data": []}
+
+    monkeypatch.setattr(zotero, "search_zotero", _none)
+    monkeypatch.setattr(zotero, "get_doi_index", _empty_index)
+    monkeypatch.setattr(apis, "s2_search", _no_s2)
+
+
+async def test_law_hint_adds_openalex_law_and_core(stub_sources, monkeypatch):
+    seen_subfields: list = []
+
+    async def oa(query, limit=10, subfield=None, **kw):
+        seen_subfields.append(subfield)
+        if subfield:
+            return {"results": [{"id": "https://openalex.org/W2591022433", "title": "How Qualified Immunity Fails",
+                                 "doi": None, "publication_year": 2017, "authorships": [],
+                                 "primary_location": {"source": {"display_name": "The Yale Law Journal"}}}]}
+        return {"results": []}
+
+    async def core_law(query, limit=10, start_year=None, end_year=None):
+        return [{"title": "How Qualified Immunity Fails", "authors": [], "year": "2017", "doi": None,
+                 "abstract": "Abstract from CORE.", "venue": "Yale Law School", "url": "https://core.ac.uk/download/9.pdf",
+                 "has_pdf": True}]
+
+    monkeypatch.setattr(apis, "openalex_search", oa)
+    monkeypatch.setattr(core_api, "search_core_law", core_law)
+
+    diag: dict = {}
+    hits = await core_search.search_papers("qualified immunity", domain_hint="law", diagnostics=diag)
+    assert seen_subfields.count(apis.OPENALEX_LAW_SUBFIELD) == 1 and None in seen_subfields
+    assert diag["counts"]["openalex_law"] == 1 and diag["counts"]["core_law"] == 1
+    # Same DOI-less article from both sources: merged on title, keeping both handles.
+    assert len(hits) == 1, [(x.found_in, x.title, x.year) for x in hits]
+    h = hits[0]
+    assert h.found_in == ["openalex_law", "core_law"]
+    assert h.openalex_id == "W2591022433"
+    assert h.abstract == "Abstract from CORE." and h.url == "https://core.ac.uk/download/9.pdf"
+
+
+async def test_no_law_sources_without_hint(stub_sources, monkeypatch):
+    called = []
+
+    async def oa(query, limit=10, subfield=None, **kw):
+        called.append(subfield)
+        return {"results": []}
+
+    async def core_law(*a, **kw):
+        raise AssertionError("CORE law search must only run for domain_hint='law'")
+
+    monkeypatch.setattr(apis, "openalex_search", oa)
+    monkeypatch.setattr(core_api, "search_core_law", core_law)
+    await core_search.search_papers("qualified immunity")
+    assert called == [None]
+
+
+# ── citation tools by OpenAlex id ────────────────────────────────────────
+
+def test_citation_target():
+    from academic_mcp import server
+
+    assert server._citation_target({"doi": "10.1/x"}) == ("10.1/x", None)
+    assert server._citation_target({"openalex_id": "w2591022433"}) == ("OpenAlex W2591022433", "W2591022433")
+    assert server._citation_target({"doi": "https://openalex.org/W2591022433"}) == (
+        "OpenAlex W2591022433", "W2591022433")
+    with pytest.raises(ValueError):
+        server._citation_target({})
+
+
+async def test_get_citations_by_openalex_id(monkeypatch):
+    from academic_mcp import server
+    from academic_mcp.core import citations
+    from academic_mcp.core.types import CitationsResult
+
+    seen = {}
+
+    async def fake(doi, **kw):
+        seen.update(kw, doi=doi)
+        return CitationsResult(doi=doi, direction="citations", total=0, items=[])
+
+    monkeypatch.setattr(citations, "get_citations", fake)
+    monkeypatch.setattr(config, "overton_api_key", "")
+    out = await server._handle_get_citations({"openalex_id": "W2591022433"})
+    assert seen["openalex_id"] == "W2591022433"
+    assert "OpenAlex W2591022433" in out[0].text
+
+
+def test_short_title_key_is_strict():
+    from academic_mcp.core.search import SearchHit, _first_surname, short_title_key
+
+    def hit(title, year, authors=()):
+        return SearchHit(title=title, authors=list(authors), year=year, found_in=["x"])
+
+    assert short_title_key(hit("How Qualified Immunity Fails", 2017)) == "how qualified immunity fails|2017"
+    assert short_title_key(hit("How Qualified Immunity Fails", "2017")) == "how qualified immunity fails|2017"
+    assert short_title_key(hit("Introduction", 2017)) == ""          # too generic
+    assert short_title_key(hit("Notes", None)) == ""
+    assert short_title_key(hit("How Qualified Immunity Fails", None)) == ""  # needs a year
+    assert short_title_key(hit("A much longer title of five words", 2017)) == ""  # normal key covers it
+    assert _first_surname(hit("t", 1, ["Schwartz, Joanna C."])) == "schwartz"
+    assert _first_surname(hit("t", 1, ["Joanna C. Schwartz"])) == "schwartz"
+
+
+async def test_short_titles_by_different_authors_stay_apart(stub_sources, monkeypatch):
+    async def oa(query, limit=10, subfield=None, **kw):
+        if not subfield:
+            return {"results": []}
+        return {"results": [{"id": "https://openalex.org/W1", "title": "The Takings Clause", "doi": None,
+                             "publication_year": 2019,
+                             "authorships": [{"author": {"display_name": "Jane Smith"}}]}]}
+
+    async def core_law(*a, **kw):
+        return [{"title": "The Takings Clause", "authors": ["Brown, Tom"], "year": "2019", "doi": None,
+                 "abstract": None, "venue": "X Law School", "url": "https://core.ac.uk/download/1.pdf",
+                 "has_pdf": True}]
+
+    monkeypatch.setattr(apis, "openalex_search", oa)
+    monkeypatch.setattr(core_api, "search_core_law", core_law)
+    hits = await core_search.search_papers("takings", domain_hint="law")
+    assert len(hits) == 2
+
+
+async def test_same_title_different_articles_stay_apart(stub_sources, monkeypatch):
+    """Fredman (Indus. L.J.) and Sales (Jud. Rev.) both wrote 'The Public Sector Equality Duty' in 2011."""
+    from academic_mcp import heinonline
+
+    async def oa(query, limit=10, subfield=None, **kw):
+        if subfield:
+            return {"results": []}
+        return {"results": [{"id": "https://openalex.org/W9", "title": "The Public Sector Equality Duty", "doi": None,
+                             "publication_year": 2011,
+                             "authorships": [{"author": {"display_name": "Philip Sales"}}],
+                             "primary_location": {"source": {"display_name": "Judicial Review"}}}]}
+
+    async def hein(query, limit=20, start_year=None, end_year=None):
+        return [heinonline.HeinHit(title="The Public Sector Equality Duty", journal="Industrial Law Journal",
+                                   year="2011", authors=["Fredman, Sandra"], cite="40 Indus. L.J. 405 (2011)",
+                                   page_url="https://access.heinonline.com/HOL/Page?handle=hein.journals/indlj40&div=36"),
+                heinonline.HeinHit(title="The Public Sector Equality Duty", journal="Judicial Review",
+                                   year="2011", authors=["Sales, Justice"], cite="16 Jud. Rev. 1 (2011)")]
+
+    async def core_law(*a, **kw):
+        return []
+
+    monkeypatch.setattr(apis, "openalex_search", oa)
+    monkeypatch.setattr(core_api, "search_core_law", core_law)
+    monkeypatch.setattr(heinonline, "available", lambda: True)
+    monkeypatch.setattr(heinonline, "search", hein)
+    hits = await core_search.search_papers("public sector equality duty", domain_hint="law")
+    by_venue = {h.venue: h for h in hits}
+    assert set(by_venue) == {"Judicial Review", "Industrial Law Journal"}
+    assert by_venue["Industrial Law Journal"].reference_note == "40 Indus. L.J. 405 (2011)"
+    # "Sales, Justice" (Hein's form) still merges with OpenAlex's "Philip Sales".
+    assert by_venue["Judicial Review"].found_in == ["openalex", "heinonline"]
+    assert by_venue["Judicial Review"].reference_note == "16 Jud. Rev. 1 (2011)"
+
+
+def test_same_work_rules():
+    from academic_mcp.core.search import SearchHit, _same_work
+
+    def h(year, authors):
+        return SearchHit(title="t", authors=authors, year=year, found_in=["x"])
+
+    assert _same_work(h(2011, ["Sandra Fredman"]), h("2011", ["Fredman, Sandra"]))
+    assert _same_work(h(2011, ["Sandra Fredman"]), h(2012, []))           # online-first year
+    assert not _same_work(h(2011, ["Sandra Fredman"]), h(2011, ["Sales, Justice"]))
+    assert not _same_work(h(2011, []), h(2015, []))

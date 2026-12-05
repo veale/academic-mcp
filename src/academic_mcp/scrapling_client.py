@@ -1,0 +1,91 @@
+"""The one way to talk to the remote Scrapling MCP server.
+
+Every caller (PDF fetching, HeinOnline, SSRN cookie sessions) opens its
+connection here, so they all send the server's bearer token and share the
+same timeouts. Until December 2026 the HeinOnline and SSRN paths built their
+own connections without the token; the server answered 401, the MCP client
+raised a bare "unhandled errors in a TaskGroup", and the failure was logged
+at debug level, so both routes had silently never worked. A test now fails if
+any other module opens a Scrapling connection itself.
+"""
+
+from __future__ import annotations
+
+import logging
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from typing import AsyncIterator
+
+from .config import config
+
+logger = logging.getLogger(__name__)
+
+
+class ScraplingUnavailable(RuntimeError):
+    """No remote Scrapling server is configured, or the MCP SDK is missing."""
+
+
+def available() -> bool:
+    return bool((config.scrapling_mcp_url or "").strip())
+
+
+def auth_headers() -> dict[str, str] | None:
+    token = (config.scrapling_mcp_auth_token or "").strip()
+    return {"Authorization": f"Bearer {token}"} if token else None
+
+
+def describe_error(exc: BaseException) -> str:
+    """A readable cause for an MCP client failure.
+
+    The streamable-HTTP client wraps the real error (an HTTP 401, a refused
+    connection) in nested ExceptionGroups whose own message says nothing.
+    """
+    seen: list[str] = []
+
+    def walk(e: BaseException) -> None:
+        subs = getattr(e, "exceptions", None)
+        if subs:
+            for sub in subs:
+                walk(sub)
+            return
+        msg = str(e).strip() or type(e).__name__
+        status = getattr(getattr(e, "response", None), "status_code", None)
+        if status and str(status) not in msg:
+            msg = f"HTTP {status}: {msg}"
+        if msg not in seen:
+            seen.append(msg)
+
+    walk(exc)
+    text = "; ".join(seen) or type(exc).__name__
+    if "401" in text or "403" in text:
+        text += " (check SCRAPLING_MCP_AUTH_TOKEN)"
+    return text
+
+
+@asynccontextmanager
+async def scrapling_session(
+    *, connect_timeout: float = 10, read_timeout: float = 90,
+) -> AsyncIterator["object"]:
+    """An initialised, authenticated MCP ClientSession on the Scrapling server.
+
+    Raises ScraplingUnavailable when none is configured; connection and auth
+    errors propagate (pass them through describe_error for logging).
+    """
+    url = (config.scrapling_mcp_url or "").strip()
+    if not url:
+        raise ScraplingUnavailable("SCRAPLING_MCP_URL is not set")
+    try:
+        from mcp.client.session import ClientSession
+        from mcp.client.streamable_http import streamablehttp_client
+    except ImportError as exc:  # pragma: no cover - depends on install extras
+        raise ScraplingUnavailable("MCP client SDK not installed (pip install 'mcp[cli]')") from exc
+
+    async with streamablehttp_client(
+        url,
+        headers=auth_headers(),
+        timeout=timedelta(seconds=connect_timeout),
+        sse_read_timeout=timedelta(seconds=read_timeout),
+    ) as (read_stream, write_stream, _):
+        async with ClientSession(read_stream, write_stream) as session:
+            await session.initialize()
+            yield session

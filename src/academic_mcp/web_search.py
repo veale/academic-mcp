@@ -350,104 +350,25 @@ async def search_for_pdf(
 
 async def fetch_from_heinonline(
     title: str,
-    client: httpx.AsyncClient,
+    client: httpx.AsyncClient | None = None,
 ) -> "Path | None":
-    """Search HeinOnline and download a law review PDF via a persistent session.
+    """Find a law-review article on HeinOnline by title and download its PDF.
 
-    Requires: GOST_PROXY_URL (institutional access) + SCRAPLING_MCP_URL.
-    Uses the open_session / fetch / close_session flow from the Scrapling MCP
-    server to maintain cookies across the multi-step HeinOnline download.
+    Plain HTTP through the institutional proxy (see heinonline.py); the old
+    headless-browser flow never completed (no Scrapling auth, then a PDF
+    download that hangs the browser). ``client`` is accepted for
+    compatibility and unused: HeinOnline needs its own cookie-carrying client.
     """
-    from pathlib import Path
+    from . import heinonline
 
-    if not (config.gost_proxy_url and config.scrapling_mcp_url):
-        logger.debug("HeinOnline: skipping (no proxy or Scrapling MCP URL)")
+    if not heinonline.available():
+        logger.debug("HeinOnline: skipping (no institutional proxy)")
         return None
-
     try:
-        from mcp.client.streamable_http import streamablehttp_client
-        from mcp.client.session import ClientSession
-    except ImportError:
-        return None
-
-    from urllib.parse import quote
-
-    mcp_url = config.scrapling_mcp_url.strip()
-
-    try:
-        async with streamablehttp_client(mcp_url) as (read_stream, write_stream, _):
-            async with ClientSession(read_stream, write_stream) as session:
-                await session.initialize()
-
-                # Step 1: Open persistent session with proxy + Cloudflare solving
-                open_result = await session.call_tool("open_session", {
-                    "session_type": "dynamic",
-                    "proxy": config.gost_proxy_url,
-                    "solve_cloudflare": True,
-                })
-                if open_result.isError:
-                    logger.debug("HeinOnline: open_session failed")
-                    return None
-                session_data = _parse_json_result(open_result)
-                session_id = (session_data or {}).get("session_id")
-                if not session_id:
-                    logger.debug("HeinOnline: no session_id in open_session response")
-                    return None
-
-                try:
-                    # Step 2: Search HeinOnline
-                    search_url = (
-                        f"https://heinonline.org/HOL/LuceneSearch?"
-                        f"terms={quote(title)}&collection=all&searchtype=advanced"
-                        f"&typea=text&submit=Go&all=true"
-                    )
-                    search_html = await _scrapling_session_fetch(session, session_id, search_url)
-                    if not search_html:
-                        return None
-
-                    # Step 3: Extract first result link
-                    article_url = _extract_heinonline_result(search_html, "https://heinonline.org")
-                    if not article_url:
-                        logger.debug("HeinOnline: no search result found for %r", title[:60])
-                        return None
-
-                    # Step 4: Fetch article page
-                    article_html = await _scrapling_session_fetch(session, session_id, article_url)
-                    if not article_html:
-                        return None
-
-                    # Step 5: Find PDF download button
-                    pdf_page_url = _extract_hein_pdf_button(article_html, article_url)
-                    if not pdf_page_url:
-                        logger.debug("HeinOnline: no PDF button found on %s", article_url)
-                        return None
-
-                    # Step 6: Fetch PDF staging page → meta refresh URL
-                    staging_html = await _scrapling_session_fetch(session, session_id, pdf_page_url)
-                    if not staging_html:
-                        return None
-
-                    actual_pdf_url = _extract_meta_refresh_url(staging_html, pdf_page_url)
-                    if not actual_pdf_url:
-                        logger.debug("HeinOnline: no meta-refresh URL on staging page")
-                        return None
-
-                    # Step 7: Download the actual PDF via proxied HTTP
-                    from .pdf_fetcher import fetch_proxied
-                    path = await fetch_proxied(actual_pdf_url)
-                    if path:
-                        logger.info("Downloaded law review PDF from HeinOnline: %s", actual_pdf_url)
-                    return path
-
-                finally:
-                    try:
-                        await session.call_tool("close_session", {"session_id": session_id})
-                    except Exception:
-                        pass
-
+        return await heinonline.fetch_pdf_by_title(title)
     except Exception as e:
-        logger.debug("HeinOnline fetch failed: %s", e)
-    return None
+        logger.warning("HeinOnline fetch failed for %r: %s", title[:80], e)
+        return None
 
 
 def _parse_json_result(mcp_result) -> dict | None:
@@ -483,69 +404,6 @@ async def _scrapling_session_fetch(session, session_id: str, url: str) -> str | 
     except Exception as e:
         logger.debug("Scrapling session fetch failed for %s: %s", url, e)
     return None
-
-
-def _extract_heinonline_result(html: str, base_url: str) -> str | None:
-    """Extract the first article URL from a HeinOnline search results page."""
-    from urllib.parse import urljoin
-    # HeinOnline result links are in elements with class lucene_search_result_b
-    match = re.search(
-        r'class=["\'][^"\']*lucene_search_result_b[^"\']*["\'][^>]*>.*?<a[^>]+href=["\']([^"\']+)["\']',
-        html, re.DOTALL | re.IGNORECASE,
-    )
-    if match:
-        href = match.group(1)
-        return urljoin(base_url, href)
-
-    # Fallback: any HOL link
-    match = re.search(r'href=["\'](/HOL/Page\?[^"\']+)["\']', html, re.IGNORECASE)
-    if match:
-        return urljoin(base_url, match.group(1))
-    return None
-
-
-def _extract_hein_pdf_button(html: str, base_url: str) -> str | None:
-    """Extract the PDF download button URL from a HeinOnline article page."""
-    from urllib.parse import urljoin
-    # Zotero translator looks for [data-original-title*="Download PDF"]
-    match = re.search(
-        r'data-original-title=["\'][^"\']*[Dd]ownload\s*PDF[^"\']*["\'][^>]*>.*?href=["\']([^"\']+)["\']|'
-        r'href=["\']([^"\']+)["\'][^>]*data-original-title=["\'][^"\']*[Dd]ownload\s*PDF[^"\']*["\']',
-        html, re.DOTALL | re.IGNORECASE,
-    )
-    if match:
-        href = match.group(1) or match.group(2)
-        return urljoin(base_url, href)
-
-    # Fallback: any link with "PDF" in the text near download
-    match = re.search(
-        r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>[^<]*[Dd]ownload\s*PDF[^<]*</a>',
-        html, re.IGNORECASE,
-    )
-    if match:
-        return urljoin(base_url, match.group(1))
-    return None
-
-
-def _extract_meta_refresh_url(html: str, base_url: str) -> str | None:
-    """Extract URL from <meta http-equiv="Refresh" content="N;url=...">."""
-    from urllib.parse import urljoin
-    match = re.search(
-        r'<meta[^>]+http-equiv=["\']?Refresh["\']?[^>]+content=["\']'
-        r'(\d+)\s*;\s*url=([^"\'>\s]+)',
-        html, re.IGNORECASE,
-    )
-    if not match:
-        # Also try the reversed attribute order
-        match = re.search(
-            r'<meta[^>]+content=["\'](\d+)\s*;\s*url=([^"\'>\s]+)["\'][^>]+'
-            r'http-equiv=["\']?Refresh["\']?',
-            html, re.IGNORECASE,
-        )
-    if not match:
-        return None
-    url = match.group(2).strip().strip("'\"")
-    return urljoin(base_url, url)
 
 
 # ---------------------------------------------------------------------------
@@ -626,45 +484,36 @@ async def fetch_ssrn_with_cookies(url: str) -> str | None:
     if not cookies:
         return None
 
-    try:
-        from mcp.client.streamable_http import streamablehttp_client
-        from mcp.client.session import ClientSession
-    except ImportError:
-        return None
-
-    mcp_url = config.scrapling_mcp_url.strip()
+    from .scrapling_client import describe_error, scrapling_session
 
     try:
-        async with streamablehttp_client(mcp_url) as (read_stream, write_stream, _):
-            async with ClientSession(read_stream, write_stream) as session:
-                await session.initialize()
+        async with scrapling_session() as session:
+            open_args: dict = {
+                "session_type": "dynamic",
+                "cookies": cookies,
+                "solve_cloudflare": True,
+            }
+            if config.gost_proxy_url:
+                open_args["proxy"] = config.gost_proxy_url
 
-                open_args: dict = {
-                    "session_type": "dynamic",
-                    "cookies": cookies,
-                    "solve_cloudflare": True,
-                }
-                if config.gost_proxy_url:
-                    open_args["proxy"] = config.gost_proxy_url
+            open_result = await session.call_tool("open_session", open_args)
+            if open_result.isError:
+                logger.debug("SSRN cookie session: open_session failed")
+                return None
+            session_data = _parse_json_result(open_result)
+            session_id = (session_data or {}).get("session_id")
+            if not session_id:
+                return None
 
-                open_result = await session.call_tool("open_session", open_args)
-                if open_result.isError:
-                    logger.debug("SSRN cookie session: open_session failed")
-                    return None
-                session_data = _parse_json_result(open_result)
-                session_id = (session_data or {}).get("session_id")
-                if not session_id:
-                    return None
-
+            try:
+                html = await _scrapling_session_fetch(session, session_id, url)
+                return html
+            finally:
                 try:
-                    html = await _scrapling_session_fetch(session, session_id, url)
-                    return html
-                finally:
-                    try:
-                        await session.call_tool("close_session", {"session_id": session_id})
-                    except Exception:
-                        pass
+                    await session.call_tool("close_session", {"session_id": session_id})
+                except Exception:
+                    pass
 
     except Exception as e:
-        logger.debug("SSRN cookie fetch failed for %s: %s", url, e)
+        logger.warning("SSRN cookie fetch failed for %s: %s", url, describe_error(e))
     return None

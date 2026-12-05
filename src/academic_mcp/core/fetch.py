@@ -1466,9 +1466,22 @@ async def _fetch_article(
                         _parsed = _urlparse(url)
                         _url_path_lower = (_parsed.path or "").lower()
                         _url_pdf_path: "Path | None" = None
+                        _url_pdf_source = "url_direct_pdf"
+
+                        # HeinOnline article pages: signed in by IP through the
+                        # institutional proxy; the PDF sits behind two redirect
+                        # pages that heinonline.py follows.
+                        from .. import heinonline as _hein
+                        if _hein.is_hein_url(url) and _hein.available():
+                            try:
+                                _url_pdf_path = await _hein.fetch_pdf_for_url(url)
+                            except Exception as _he:
+                                logger.warning("URL tier: HeinOnline fetch failed for %s: %s", url, _he)
+                            if _url_pdf_path:
+                                _url_pdf_source = "heinonline"
 
                         # Fast path: URL ends in .pdf — try direct download first.
-                        if _url_path_lower.endswith(".pdf"):
+                        if not _url_pdf_path and _url_path_lower.endswith(".pdf"):
                             try:
                                 _url_pdf_path = await pdf_fetcher.fetch_direct(url)
                             except Exception as _ue:
@@ -1490,7 +1503,7 @@ async def _fetch_article(
 
                         if _url_pdf_path:
                             result = await _cache_pdf_and_return(
-                                _url_pdf_path, doi, "url_direct_pdf",
+                                _url_pdf_path, doi, _url_pdf_source,
                                 pages_str, mode, section_name, range_start, range_end,
                             )
 
@@ -1854,8 +1867,7 @@ async def _fetch_article(
                     if result is None and web_search._looks_like_law_review(cite_meta):
                         _hein_title = cite_meta.get("title") or (_ssrn_remap or {}).get("title")
                         if _hein_title:
-                            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as _hc:
-                                _hein_path = await web_search.fetch_from_heinonline(_hein_title, _hc)
+                            _hein_path = await web_search.fetch_from_heinonline(_hein_title)
                             if _hein_path:
                                 result = await _cache_pdf_and_return(
                                     _hein_path, doi, "heinonline",

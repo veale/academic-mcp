@@ -141,6 +141,14 @@ class Config:
         default_factory=lambda: os.getenv("CORE_API_KEY", "")
     )
 
+    # ── HeinOnline (law journals, via the institutional proxy) ───────
+    # Used only when GOST_PROXY_URL is set: law searches (domain_hint='law')
+    # and reading HeinOnline articles. Set false to switch it off.
+    heinonline_enabled: bool = field(
+        default_factory=lambda: os.getenv("HEINONLINE_ENABLED", "true").lower()
+        in ("true", "1", "yes")
+    )
+
     # ── Overton (policy documents and their citations of research) ───
     # Personal key from app.overton.io ("Generate API call"); 1 call/second.
     overton_api_key: str = field(

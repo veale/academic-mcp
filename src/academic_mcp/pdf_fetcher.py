@@ -21,7 +21,6 @@ import logging
 import re
 import tempfile
 from pathlib import Path
-from datetime import timedelta
 from urllib.parse import urlparse, urljoin
 
 import httpx
@@ -342,7 +341,7 @@ async def fetch_with_scrapling(
 #
 # Scrapling uses the Streamable HTTP transport (MCP spec March 2025) at the
 # /mcp endpoint.  The old SSE transport (mcp.client.sse) is incompatible
-# with this and returns HTTP 400.  Use streamablehttp_client instead.
+# with this and returns HTTP 400. Connections are opened by scrapling_client.
 # --------------------------------------------------------------------------
 
 # Prefer stealthy_fetch — it has fingerprint spoofing and solve_cloudflare.
@@ -365,50 +364,39 @@ async def _scrapling_via_mcp(
     call. PDF-link following (the second call) is the caller's responsibility
     so the HTML can be used for article extraction first.
     """
-    try:
-        from mcp.client.streamable_http import streamablehttp_client
-        from mcp.client.session import ClientSession
-    except ImportError:
-        logger.warning(
-            "MCP client SDK not available — cannot connect to Scrapling "
-            "MCP server.  Install with: pip install 'mcp[cli]'"
-        )
-        return None, None, None
+    from .scrapling_client import ScraplingUnavailable, describe_error, scrapling_session
 
     try:
-        headers = {"Authorization": "Bearer " + config.scrapling_mcp_auth_token} if config.scrapling_mcp_auth_token else None
-        async with streamablehttp_client(mcp_url, headers=headers, timeout=timedelta(seconds=10),
-                                         sse_read_timeout=timedelta(seconds=90)) as (read_stream, write_stream, _):
-            async with ClientSession(read_stream, write_stream) as session:
-                await session.initialize()
+        async with scrapling_session() as session:
+            tool_name = await _discover_tool(session)
+            if not tool_name:
+                return None, None, None
 
-                tool_name = await _discover_tool(session)
-                if not tool_name:
-                    return None, None, None
+            args = _build_tool_args(url, tool_name, use_proxy=use_proxy)
+            result = await _mcp_call(session, tool_name, args)
+            if result is None:
+                return None, None, None
 
-                args = _build_tool_args(url, tool_name, use_proxy=use_proxy)
-                result = await _mcp_call(session, tool_name, args)
-                if result is None:
-                    return None, None, None
+            # Did we get a PDF directly?
+            path = _decode_pdf_from_result(result, url)
+            if path:
+                return path, None, None
 
-                # Did we get a PDF directly?
-                path = _decode_pdf_from_result(result, url)
-                if path:
-                    return path, None, None
+            # Return HTML to the caller — they decide whether to extract
+            # article text or follow a PDF download link.
+            structured = getattr(result, "structuredContent", None)
+            raw_text = json.dumps(structured) if structured else _text_from_result(result)
+            if not raw_text:
+                logger.debug("Scrapling MCP returned no content for %s", url)
+                return None, None, None
 
-                # Return HTML to the caller — they decide whether to extract
-                # article text or follow a PDF download link.
-                structured = getattr(result, "structuredContent", None)
-                raw_text = json.dumps(structured) if structured else _text_from_result(result)
-                if not raw_text:
-                    logger.debug("Scrapling MCP returned no content for %s", url)
-                    return None, None, None
+            html, final_url = _unwrap_scrapling_response(raw_text)
+            return None, html, final_url or url
 
-                html, final_url = _unwrap_scrapling_response(raw_text)
-                return None, html, final_url or url
-
+    except ScraplingUnavailable as e:
+        logger.warning("Scrapling MCP unavailable: %s", e)
     except Exception as e:
-        logger.warning("Scrapling MCP session failed for %s: %s", url, str(e).splitlines()[0])
+        logger.warning("Scrapling MCP session failed for %s: %s", url, describe_error(e))
     return None, None, None
 
 

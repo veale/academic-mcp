@@ -170,13 +170,40 @@ def _openalex_mailto_param() -> dict[str, str]:
     return {"mailto": config.unpaywall_email or "academic-mcp@example.com"}
 
 
+# OpenAlex subfield id for Law (field: Social Sciences). Most US law reviews
+# are indexed without DOIs, so the general ranking buries them; restricting
+# a second query to this subfield surfaces them.
+OPENALEX_LAW_SUBFIELD = "3308"
+
+
+@ttl_cached("openalex_source_id")
+async def openalex_source_id(name: str) -> str | None:
+    """Resolve a venue name to an OpenAlex source id (``S…``), best match first."""
+    resp = await _request_with_retry(
+        _client(), "GET", f"{OA_BASE}/sources",
+        params={"search": name, "per_page": 1, "select": "id,display_name",
+                **_openalex_mailto_param()},
+        headers=_openalex_headers(),
+    )
+    resp.raise_for_status()
+    results = resp.json().get("results") or []
+    return results[0]["id"].split("/")[-1] if results else None
+
+
 @ttl_cached("openalex_search")
 async def openalex_search(
     query: str, limit: int = 10, page: int = 1,
     start_year: int | None = None, end_year: int | None = None,
     venue: str | None = None,
+    subfield: str | None = None,
 ) -> dict:
-    """Search OpenAlex works."""
+    """Search OpenAlex works.
+
+    ``venue`` is resolved to a source id first: OpenAlex rejects the old
+    ``host_venue`` filter outright, which made every venue-filtered search
+    lose its OpenAlex results. ``subfield`` restricts to one OpenAlex topic
+    subfield (e.g. OPENALEX_LAW_SUBFIELD).
+    """
     params: dict[str, Any] = {
         "search": query, "per_page": limit, "page": page,
         **_openalex_mailto_param(),
@@ -191,7 +218,13 @@ async def openalex_search(
     elif end_year:
         filters.append(f"publication_year:-{end_year}")
     if venue:
-        filters.append(f"host_venue.display_name:{venue}")
+        source_id = await openalex_source_id(venue)
+        if source_id:
+            filters.append(f"primary_location.source.id:{source_id}")
+        else:
+            logger.info("OpenAlex has no source matching venue %r; not filtering by it", venue)
+    if subfield:
+        filters.append(f"primary_topic.subfield.id:{subfield}")
     if filters:
         params["filter"] = ",".join(filters)
 
@@ -558,6 +591,10 @@ def _primo_extract_url(subfield_str: str) -> str | None:
     return m.group(1).strip() if m else None
 
 
+class PrimoRejected(RuntimeError):
+    """Primo answered 400: the request itself is wrong, so retrying won't help."""
+
+
 def _primo_build_q(query: str) -> str:
     """Translate a search query to Primo's field,precision,terms format.
 
@@ -596,12 +633,15 @@ async def primo_search(
 
     # Only the six parameters documented in the Primo REST guide.
     # Extra undocumented parameters (skipDelivery, conVoc, qExclude, etc.)
-    # cause 400 responses on some Primo instances.
+    # cause 400 responses on some Primo instances. The scope parameter is
+    # ``scope``: Primo accepted ``search_scope`` until November 2026, then
+    # began answering 400 to it (intermittently from 18 November, almost
+    # always from 5 December).
     params: dict[str, Any] = {
         "q": _primo_build_q(query),
         "vid": config.primo_vid,
         "tab": config.primo_tab,
-        "search_scope": config.primo_search_scope,
+        "scope": config.primo_search_scope,
         "limit": min(limit, 50),
         "offset": offset,
     }
@@ -621,13 +661,17 @@ async def primo_search(
             client = _proxied_client() if use_proxy else _client()
             resp = await _request_with_retry(client, "GET", url, params=params)
             if resp.status_code == 400:
+                # Raised rather than returning [], so search diagnostics show
+                # Primo as failed instead of as a source with no matches.
                 logger.warning(
                     "Primo returned 400 for query %r — params: %s", query, params
                 )
-                return []
+                raise PrimoRejected(f"Primo rejected the search (HTTP 400) for {query!r}")
             resp.raise_for_status()
             data = resp.json()
             break
+        except PrimoRejected:
+            raise
         except Exception as exc:
             if use_proxy and config.gost_proxy_url:
                 logger.debug("Primo via proxy failed (%s), retrying direct", exc)
@@ -729,7 +773,9 @@ async def primo_search_law_reviews(
     seen_dois: set[str] = set()
 
     # The two journal-title constraints that together cover the vast
-    # majority of law reviews and legal journals.
+    # majority of law reviews and legal journals. Primo VE has no searchable
+    # ``jtitle`` field (a jtitle clause silently matches nothing); the journal
+    # title is indexed under ``addtitle``.
     # "law" catches: Harvard Law Review, Yale L.J., Criminal Law Forum,
     #   International Law Quarterly, Law & Society Review, etc.
     # "legal" catches: Journal of Legal Studies, Legal Theory,
@@ -738,17 +784,17 @@ async def primo_search_law_reviews(
 
     for jtitle_term in jtitle_constraints:
         # Build the multi-field query:
-        #   any,contains,{user_query},AND;jtitle,contains,{law|legal}
+        #   any,contains,{user_query},AND;addtitle,contains,{law|legal}
         # This means: user's keywords in any field AND journal title
         # contains "law" (or "legal").
         clean_query = _re.sub(r'\b\w+:', '', query).strip() or query
-        q_value = f"any,contains,{clean_query},AND;jtitle,contains,{jtitle_term}"
+        q_value = f"any,contains,{clean_query},AND;addtitle,contains,{jtitle_term}"
 
         params: dict[str, Any] = {
             "q": q_value,
             "vid": config.primo_vid,
             "tab": config.primo_tab,
-            "search_scope": config.primo_search_scope,
+            "scope": config.primo_search_scope,
             "limit": min(limit, 50),
             "offset": 0,
         }

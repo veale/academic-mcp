@@ -82,6 +82,50 @@ def normalize_title(title: str | None) -> str:
     return norm if len(norm.split()) >= 5 else ""
 
 
+def short_title_key(hit) -> str:
+    """A merge key for 3–4 word titles: title + year + first author's surname.
+
+    normalize_title refuses titles under five words, as too generic to merge
+    on. Law-review titles are often that short ("How Qualified Immunity
+    Fails") and the same article arrives DOI-less from OpenAlex, CORE and
+    Primo, so short titles get this stricter key instead. Without a year
+    there is no key; the surname is left blank when a record lists no
+    authors (matched by _short_title_match).
+    """
+    if not hit.title or not hit.year:
+        return ""
+    norm = " ".join(_TITLE_NOISE.sub(" ", hit.title.lower()).split())
+    if not 3 <= len(norm.split()) < 5:
+        return ""
+    return f"{norm}|{str(hit.year)[:4]}"
+
+
+def _first_surname(hit) -> str:
+    if not hit.authors:
+        return ""
+    name = hit.authors[0].strip()
+    last = name.split(",")[0] if "," in name else name.split()[-1] if name.split() else ""
+    return _TITLE_NOISE.sub("", last.lower())
+
+
+def _same_work(a, b) -> bool:
+    """Whether two title-matched records can be one work.
+
+    Same-title articles are common in law ("The Public Sector Equality Duty"
+    is the title of at least two 2011 articles, in the Industrial Law Journal
+    and Judicial Review), so a title match alone must not merge records. When
+    both sides carry a year they must agree within one (online-first vs
+    print); when both name a first author the surnames must match.
+    """
+    ya, yb = str(a.year or "")[:4], str(b.year or "")[:4]
+    if ya.isdigit() and yb.isdigit() and abs(int(ya) - int(yb)) > 1:
+        return False
+    sa, sb = _first_surname(a), _first_surname(b)
+    if sa and sb and sa != sb:
+        return False
+    return True
+
+
 def _bare_doi(doi: str | None) -> str:
     if not doi:
         return ""
@@ -717,11 +761,12 @@ async def search_papers(
             ))
         return out
 
-    async def fetch_openalex() -> list[SearchHit]:
+    async def fetch_openalex(subfield: str | None = None, tag: str = "openalex") -> list[SearchHit]:
         out: list[SearchHit] = []
         oa = await apis.openalex_search(
             query, limit=per_source_limit,
             start_year=start_year, end_year=end_year, venue=venue,
+            subfield=subfield,
         )
         for work in oa.get("results", []):
             doi = apis.extract_doi(work)
@@ -748,13 +793,64 @@ async def search_papers(
                 abstract=reconstruct_abstract(work.get("abstract_inverted_index")) or None,
                 citations=work.get("cited_by_count"),
                 venue=_oa_source.get("display_name") or None,
-                found_in=["openalex"],
+                found_in=[tag],
                 in_zotero=in_zot,
                 has_oa_pdf=(work.get("open_access") or {}).get("is_oa", False),
+                openalex_id=(work.get("id") or "").rsplit("/", 1)[-1] or None,
                 s2_id=None,
                 work_type=_oa_type or None,
                 container_title=_oa_source.get("display_name") if _oa_type in ("book-chapter",) else None,
                 url=_oa_url,
+            ))
+        return out
+
+    async def fetch_core_law() -> list[SearchHit]:
+        from .. import core_api
+
+        out: list[SearchHit] = []
+        for r in await core_api.search_core_law(
+            query, limit=per_source_limit, start_year=start_year, end_year=end_year,
+        ):
+            doi = r.get("doi")
+            doi_norm = zotero._normalize_doi(doi) if doi else None
+            out.append(SearchHit(
+                title=r["title"] or "Untitled",
+                authors=r.get("authors") or [],
+                year=r.get("year"),
+                doi=doi,
+                abstract=r.get("abstract"),
+                citations=None,
+                venue=r.get("venue"),
+                found_in=["core_law"],
+                in_zotero=bool(doi_norm and doi_norm in zot_index),
+                has_oa_pdf=bool(r.get("has_pdf")),
+                s2_id=None,
+                url=r.get("url"),
+            ))
+        return out
+
+    async def fetch_heinonline() -> list[SearchHit]:
+        from .. import heinonline
+
+        out: list[SearchHit] = []
+        for h in await heinonline.search(
+            query, limit=min(per_source_limit, 15), start_year=start_year, end_year=end_year,
+        ):
+            out.append(SearchHit(
+                title=h.title,
+                authors=h.authors,
+                year=h.year or None,
+                doi=None,
+                abstract=None,
+                citations=None,
+                venue=h.journal or None,
+                found_in=["heinonline"],
+                in_zotero=False,
+                has_oa_pdf=False,
+                s2_id=None,
+                url=h.page_url or None,
+                work_type="journal-article",
+                reference_note=h.cite or None,
             ))
         return out
 
@@ -837,6 +933,20 @@ async def search_papers(
         )
     if source in ("all", "openalex"):
         tasks["openalex"] = asyncio.ensure_future(_timed("openalex", fetch_openalex()))
+    # Law: most law reviews have no DOI and sink in general rankings. A second
+    # OpenAlex query restricted to the Law subfield, and CORE's harvest of
+    # law-school repositories, bring them back into the pool.
+    if domain_hint == "law" and source in ("all", "openalex"):
+        tasks["openalex_law"] = asyncio.ensure_future(_timed(
+            "openalex_law",
+            fetch_openalex(subfield=apis.OPENALEX_LAW_SUBFIELD, tag="openalex_law"),
+        ))
+    if domain_hint == "law" and source in ("all", "heinonline"):
+        from .. import heinonline as _hein
+        if _hein.available():
+            tasks["heinonline"] = asyncio.ensure_future(_timed("heinonline", fetch_heinonline()))
+    if domain_hint == "law" and source in ("all", "core") and config.core_api_key:
+        tasks["core_law"] = asyncio.ensure_future(_timed("core_law", fetch_core_law()))
     if source in ("all", "primo") and (config.primo_domain and config.primo_vid):
         tasks["primo"] = asyncio.ensure_future(_timed("primo", fetch_primo()))
     if (
@@ -866,8 +976,11 @@ async def search_papers(
         "semantic_zotero",
         "semantic_scholar",
         "openalex",
+        "openalex_law",
         "primo",
         "primo_law",
+        "heinonline",
+        "core_law",
     ]
 
     results: list[SearchHit] = []
@@ -876,6 +989,7 @@ async def search_papers(
     by_doi: dict[str, SearchHit] = {}
     by_zot_key: dict[str, SearchHit] = {}
     by_title: dict[str, SearchHit] = {}
+    by_short_title: dict[str, SearchHit] = {}
 
     def _find_existing(rec: SearchHit) -> SearchHit | None:
         dn = zotero._normalize_doi(rec.doi) if rec.doi else None
@@ -896,9 +1010,15 @@ async def search_papers(
         tn = normalize_title(rec.title)
         if tn and tn in by_title:
             other = by_title[tn]
-            if not dn or not other.doi:
-                return other
-            if _is_preprint_doi(rec.doi) or _is_preprint_doi(other.doi):
+            if _same_work(rec, other):
+                if not dn or not other.doi:
+                    return other
+                if _is_preprint_doi(rec.doi) or _is_preprint_doi(other.doi):
+                    return other
+        sk = short_title_key(rec)
+        if sk and sk in by_short_title:
+            other = by_short_title[sk]
+            if (not dn or not other.doi) and _same_work(rec, other):
                 return other
         return None
 
@@ -911,6 +1031,9 @@ async def search_papers(
         tn = normalize_title(rec.title)
         if tn:
             by_title.setdefault(tn, rec)
+        sk = short_title_key(rec)
+        if sk:
+            by_short_title.setdefault(sk, rec)
 
     def _merge_into(existing: SearchHit, rec: SearchHit) -> None:
         for s in rec.found_in:
@@ -933,6 +1056,8 @@ async def search_papers(
             existing.abstract = rec.abstract
         if not existing.s2_id and rec.s2_id:
             existing.s2_id = rec.s2_id
+        if not existing.openalex_id and rec.openalex_id:
+            existing.openalex_id = rec.openalex_id
         if not existing.url and rec.url:
             existing.url = rec.url
         if not existing.venue and rec.venue:

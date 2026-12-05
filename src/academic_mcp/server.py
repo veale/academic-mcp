@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -169,9 +170,12 @@ TOOLS = [
             "chapters, or up from a chapter to its siblings. For book chapters, prefer this "
             "over fetching the book as a single PDF.\n\n"
             "Use domain_hint='law' when the query involves legal scholarship, law "
-            "review articles, or legal academic research. This triggers a specialised "
-            "Primo search constrained to law journals, which covers HeinOnline and "
-            "other legal databases not indexed by Semantic Scholar or OpenAlex.\n\n"
+            "review articles, or legal academic research. Most law reviews have no DOI "
+            "and sink in general rankings, so this adds three law-specific searches: "
+            "OpenAlex restricted to its Law subfield, CORE's harvest of law-school "
+            "repositories (Digital Commons, usually with an open PDF), and Primo "
+            "constrained to law journals (HeinOnline, Lexis). Hits without a DOI show "
+            "an OpenAlex id or URL to follow up with.\n\n"
             "POLICY & GREY LITERATURE: these sources hold scholarly work only. For "
             "government, parliamentary, IGO (OECD, WHO, World Bank, UN) and think-tank "
             "publications use search_policy, or set include_policy=true here to add a "
@@ -255,10 +259,11 @@ TOOLS = [
                     "enum": ["general", "law"],
                     "description": (
                         "Domain hint for specialised search strategies. "
-                        "'law' triggers an additional Primo search constrained to law "
-                        "reviews and legal journals (HeinOnline, Lexis, Gale) — use "
-                        "this when searching for law review articles, legal scholarship, "
-                        "or any academic legal research. "
+                        "'law' adds law-specific searches: OpenAlex's Law subfield, "
+                        "CORE's law-school repositories, and Primo constrained to law "
+                        "journals (HeinOnline, Lexis, Gale) — use this when searching for "
+                        "law review articles, legal scholarship, or any academic legal "
+                        "research. "
                         "'general' (default) uses standard sources."
                     ),
                     "default": "general",
@@ -387,7 +392,7 @@ TOOLS = [
             "properties": {
                 "doi": {
                     "type": "string",
-                    "description": "DOI of the paper whose citations you want to find.",
+                    "description": "DOI of the paper whose citations you want to find. Omit for works with no DOI (common for law reviews) and pass openalex_id instead.",
                 },
                 "keywords": {
                     "type": "string",
@@ -431,7 +436,7 @@ TOOLS = [
                     ),
                 },
             },
-            "required": ["doi"],
+            "required": [],
         },
     ),
     Tool(
@@ -454,7 +459,7 @@ TOOLS = [
             "properties": {
                 "doi": {
                     "type": "string",
-                    "description": "DOI of the paper whose references you want to find.",
+                    "description": "DOI of the paper whose references you want to find. Omit for works with no DOI (common for law reviews) and pass openalex_id instead.",
                 },
                 "keywords": {
                     "type": "string",
@@ -494,7 +499,7 @@ TOOLS = [
                     ),
                 },
             },
-            "required": ["doi"],
+            "required": [],
         },
     ),
     Tool(
@@ -514,7 +519,7 @@ TOOLS = [
             "properties": {
                 "doi": {
                     "type": "string",
-                    "description": "DOI of the paper to explore.",
+                    "description": "DOI of the paper to explore. Omit for works with no DOI (common for law reviews) and pass openalex_id instead.",
                 },
                 "keywords": {
                     "type": "string",
@@ -554,7 +559,7 @@ TOOLS = [
                     ),
                 },
             },
-            "required": ["doi"],
+            "required": [],
         },
     ),
     Tool(
@@ -2108,7 +2113,12 @@ def _render_search_hit(i: int, r, current_year: int) -> str:
             text += f"  |  Citations: {r.citations}"
         text += "\n"
     if r.venue:
-        law_note = "  [law review — via Primo/HeinOnline]" if "primo_law" in r.found_in else ""
+        law_note = (
+            "  [law review — HeinOnline, via the institutional proxy]" if "heinonline" in r.found_in
+            else "  [law review — via Primo/HeinOnline]" if "primo_law" in r.found_in
+            else "  [law-school repository — via CORE]" if "core_law" in r.found_in
+            else ""
+        )
         text += f"    Venue: {r.venue}{law_note}\n"
     if _wt == "book-chapter" and r.container_title and r.container_title != r.venue:
         text += f"    In book: {r.container_title}\n"
@@ -2155,6 +2165,11 @@ def _render_search_hit(i: int, r, current_year: int) -> str:
     # fetch_fulltext.  When a DOI is present it's already the canonical handle.
     if r.url and not r.doi:
         text += f"    URL: {r.url}\n"
+    if r.openalex_id and not r.doi:
+        text += (
+            f"    OpenAlex: {r.openalex_id} — no DOI; use get_citations/get_references"
+            f"(openalex_id=\"{r.openalex_id}\")\n"
+        )
     if r.in_zotero and r.zotero_key:
         text += f"    Zotero key: {r.zotero_key}\n"
 
@@ -2627,22 +2642,42 @@ def _format_citations_result(result, policy: dict[str, int] | None = None) -> st
         lines.append("Next steps:")
         lines.append(f"→ batch_sections(dois={json.dumps(sample)}) to survey these papers")
         lines.append("→ get_citations / get_references on any result to continue exploring the graph")
+        handle = (
+            f'openalex_id="{result.doi.split(" ", 1)[1]}"' if result.doi.startswith("OpenAlex ")
+            else f'doi="{result.doi}"'
+        )
         if result.direction == "citations":
-            lines.append(f"→ get_references(doi=\"{result.doi}\") to also see what this paper cites")
+            lines.append(f"→ get_references({handle}) to also see what this paper cites")
         else:
-            lines.append(f"→ get_citations(doi=\"{result.doi}\") to also see what cites this paper")
+            lines.append(f"→ get_citations({handle}) to also see what cites this paper")
 
     return "\n".join(lines)
 
 
+def _citation_target(args: dict) -> tuple[str, str | None]:
+    """(doi-or-label, openalex_id) for the citation tools.
+
+    Works without a DOI (most law reviews) are addressed by OpenAlex id; a
+    'W…' id passed as doi is treated as one.
+    """
+    doi = (args.get("doi") or "").strip()
+    oa = (args.get("openalex_id") or "").strip() or None
+    if doi and re.fullmatch(r"(?:https://openalex\.org/)?W\d+", doi, re.IGNORECASE):
+        oa, doi = oa or doi.rsplit("/", 1)[-1].upper(), ""
+    if oa:
+        oa = oa.rsplit("/", 1)[-1].upper()
+    if not doi and not oa:
+        raise ValueError("Give a doi, or an openalex_id for works without one.")
+    return doi or f"OpenAlex {oa}", oa
+
+
 async def _handle_get_citations(args: dict) -> list[TextContent]:
     """Find forward citations (papers that cite the given DOI)."""
-    doi = args["doi"]
+    doi, openalex_id = _citation_target(args)
     keywords = args.get("keywords")
     limit = min(args.get("limit", 25), 50)
     start_year = args.get("start_year")
     end_year = args.get("end_year")
-    openalex_id = args.get("openalex_id")
 
     try:
         from .core import citations as core_citations
@@ -2677,12 +2712,11 @@ async def _handle_get_citations(args: dict) -> list[TextContent]:
 
 async def _handle_get_references(args: dict) -> list[TextContent]:
     """Find backward references (papers cited by the given DOI)."""
-    doi = args["doi"]
+    doi, openalex_id = _citation_target(args)
     keywords = args.get("keywords")
     limit = min(args.get("limit", 25), 50)
     start_year = args.get("start_year")
     end_year = args.get("end_year")
-    openalex_id = args.get("openalex_id")
 
     try:
         from .core import citations as core_citations
@@ -2709,12 +2743,11 @@ async def _handle_get_references(args: dict) -> list[TextContent]:
 
 async def _handle_get_citation_tree(args: dict) -> list[TextContent]:
     """Get both citations and references concurrently."""
-    doi = args["doi"]
+    doi, openalex_id = _citation_target(args)
     keywords = args.get("keywords")
     limit = min(args.get("limit", 10), 25)
     start_year = args.get("start_year")
     end_year = args.get("end_year")
-    openalex_id = args.get("openalex_id")
 
     try:
         from .core import citations as core_citations

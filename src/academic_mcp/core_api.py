@@ -129,3 +129,121 @@ async def download_from_core(
             logger.debug("CORE downloadUrl fetch failed for %s: %s", download_url, e)
 
     return None
+
+
+# ---------------------------------------------------------------------------
+# Law-review search
+# ---------------------------------------------------------------------------
+#
+# Law-school repositories (mostly bepress Digital Commons) are harvested by
+# CORE over OAI-PMH, which makes CORE one of the few live, searchable routes
+# to law reviews that have no DOI. CORE's search backend rejects
+# repository-id, dataProvider and fullText field filters (HTTP 500 "Illegal
+# arguments in query", December 2026), but publisher works: these
+# repositories put their school in it ("University of Michigan Law School
+# Scholarship Repository", "Penn Carey Law: Legal Scholarship Repository").
+
+_CORE_LAW_FILTER = '(publisher:"law" OR publisher:"legal")'
+# Every record carries its full text, so pages are kept small.
+_CORE_LAW_MAX = 25
+
+
+def _core_title_key(title: str | None) -> str:
+    import re
+    return re.sub(r"[^a-z0-9]+", " ", (title or "").lower()).strip()
+
+
+async def search_core_law(
+    query: str,
+    limit: int = 10,
+    start_year: int | None = None,
+    end_year: int | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> list[dict]:
+    """Search CORE for law-school repository and law-review content.
+
+    The same article is usually harvested from several repositories; copies
+    are collapsed by title, keeping the one with a PDF and a DOI. Returns
+    dicts with title, authors, year, doi, abstract, venue, url, core_id.
+    """
+    if not config.core_api_key or not (query or "").strip():
+        return []
+    terms = query.replace('"', " ").strip()
+    q = f"({terms}) AND {_CORE_LAW_FILTER}"
+    if start_year:
+        q += f" AND yearPublished>={int(start_year)}"
+    if end_year:
+        q += f" AND yearPublished<={int(end_year)}"
+    return await _search_core_law_cached(q, min(max(limit * 2, 10), _CORE_LAW_MAX), client)
+
+
+async def _search_core_law_uncached(q: str, fetch_n: int, client) -> list[dict]:
+    _owned = client is None
+    if _owned:
+        client = httpx.AsyncClient(timeout=30.0, follow_redirects=True)
+    try:
+        resp = await client.get(
+            f"{CORE_BASE}/search/works/",
+            headers=_core_headers(),
+            params={"q": q, "limit": fetch_n},
+            timeout=30,
+        )
+        if resp.status_code == 429:
+            raise RuntimeError("CORE rate limit reached")
+        resp.raise_for_status()
+        works = resp.json().get("results") or []
+    finally:
+        if _owned:
+            await client.aclose()
+
+    best: dict[str, dict] = {}
+    order: list[str] = []
+    for w in works:
+        key = _core_title_key(w.get("title"))
+        if not key:
+            continue
+        authors = [
+            (a.get("name") if isinstance(a, dict) else str(a)).strip()
+            for a in (w.get("authors") or [])
+        ]
+        display = next(
+            (link.get("url") for link in (w.get("links") or [])
+             if isinstance(link, dict) and link.get("type") == "display"),
+            None,
+        )
+        rec = {
+            "title": (w.get("title") or "").strip(),
+            "authors": [a for a in authors if a][:10],
+            "year": str(w.get("yearPublished") or "") or None,
+            "doi": (w.get("doi") or "").strip() or None,
+            "abstract": (w.get("abstract") or "").strip() or None,
+            "venue": (w.get("publisher") or "").strip() or None,
+            "url": w.get("downloadUrl") or display,
+            "has_pdf": bool(w.get("downloadUrl")),
+            "core_id": w.get("id"),
+        }
+        score = (rec["has_pdf"], bool(rec["doi"]), bool(rec["abstract"]))
+        if key not in best:
+            order.append(key)
+            best[key] = rec | {"_score": score}
+        elif score > best[key]["_score"]:
+            best[key] = rec | {"_score": score}
+    return [{k: v for k, v in best[k].items() if k != "_score"} for k in order]
+
+
+def _make_cached():
+    from .cache import ttl_cached
+
+    @ttl_cached("core_law_search")
+    async def _cached(q: str, fetch_n: int) -> list[dict]:
+        return await _search_core_law_uncached(q, fetch_n, None)
+
+    async def call(q: str, fetch_n: int, client) -> list[dict]:
+        if client is not None:  # tests inject a client; skip the cache
+            return await _search_core_law_uncached(q, fetch_n, client)
+        return await _cached(q, fetch_n)
+
+    return call
+
+
+_search_core_law_cached = _make_cached()
