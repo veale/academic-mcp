@@ -516,6 +516,52 @@ async def crossref_work(doi: str) -> dict | None:
     return resp.json().get("message")
 
 
+_BOOK_TYPES = ("book", "monograph", "edited-book", "reference-book", "book-set", "book-series")
+
+
+@ttl_cached("crossref_isbn_record")
+async def crossref_isbn_record(isbn: str) -> dict | None:
+    """The book an ISBN identifies, from Crossref: title, authors/editors, DOI.
+
+    Crossref lists the book and its chapters under the ISBN; the book record
+    is preferred, else the chapters' container title stands in for it.
+    """
+    resp = await _request_with_retry(
+        _client(), "GET", "https://api.crossref.org/works",
+        params={
+            "filter": f"isbn:{_normalize_isbn(isbn)}", "rows": 20,
+            "select": "DOI,title,subtitle,author,editor,type,container-title,ISBN,published-print,published-online,publisher",
+        },
+        headers={
+            "User-Agent": f"AcademicMCP/0.1 (mailto:{config.unpaywall_email or 'user@example.com'})",
+        },
+    )
+    if resp.status_code != 200:
+        return None
+    items = (resp.json().get("message") or {}).get("items") or []
+    if not items:
+        return None
+    book = next((i for i in items if i.get("type") in _BOOK_TYPES), None)
+    if book is not None:
+        title = (book.get("title") or [""])[0]
+        subtitle = (book.get("subtitle") or [""])[0]
+        if subtitle and subtitle.lower() not in title.lower():
+            title = f"{title}: {subtitle}"
+        people = book.get("author") or book.get("editor") or []
+        return {
+            "title": title,
+            "authors": [p.get("family") or p.get("name") or "" for p in people],
+            "doi": (book.get("DOI") or "").lower(),
+            "type": book.get("type"),
+            "publisher": book.get("publisher") or "",
+        }
+    container = next(((i.get("container-title") or [""])[0] for i in items if i.get("container-title")), "")
+    if not container:
+        return None
+    return {"title": container, "authors": [], "doi": "", "type": "book",
+            "publisher": items[0].get("publisher") or ""}
+
+
 def _normalize_isbn(isbn: str) -> str:
     """Strip dashes/spaces/URL prefixes so ISBN queries match Crossref's canonical form."""
     return "".join(c for c in (isbn or "") if c.isalnum())
@@ -774,6 +820,11 @@ async def primo_search(
         abstract_parts = display.get("description") or addata.get("abstract") or []
         abstract = abstract_parts[0] if abstract_parts else None
 
+        # ── Type and ISBNs (books, chapters, proceedings) ───────────────
+        rtype = ((display.get("type") or [""])[0] or "").lower()
+        work_type = _PRIMO_TYPES.get(rtype)
+        isbns = _primo_isbns(addata)
+
         # ── Full-text URLs ──────────────────────────────────────────────
         oa_url = None
         for link_key in ("linkunpaywall", "linktopdf", "linktohtml"):
@@ -798,11 +849,33 @@ async def primo_search(
             "in_zotero": False,       # enriched later in _handle_search
             "has_oa_pdf": bool(oa_url),
             "s2_id": None,
+            "work_type": work_type,
+            "isbns": isbns,
             "_primo_oa_url": oa_url,
             "_primo_proxy_url": proxy_url,
         })
 
     return results
+
+
+_PRIMO_TYPES = {
+    "book": "book", "books": "book", "ebook": "book",
+    "book_chapter": "book-chapter", "book_chapters": "book-chapter",
+    "conference_proceeding": "proceedings-article", "conference_proceedings": "proceedings-article",
+    "reference_entry": "reference-entry",
+    "article": "journal-article", "review": "journal-article",
+}
+
+
+def _primo_isbns(addata: dict) -> list[str]:
+    """Valid ISBN-13s from a Primo record (print and electronic)."""
+    from .fallback_service import isbns_in
+    out: list[str] = []
+    for raw in (addata.get("isbn") or []) + (addata.get("eisbn") or []):
+        for isbn in isbns_in(str(raw)):
+            if isbn not in out:
+                out.append(isbn)
+    return out
 
 
 @ttl_cached("primo_search_law_reviews")

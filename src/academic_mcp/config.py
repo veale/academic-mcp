@@ -155,6 +155,69 @@ class Config:
         default_factory=lambda: os.getenv("OVERTON_API_KEY", "").strip()
     )
 
+    # ── Last-resort fallback service (DOI / ISBN → file) ─────────────
+    # A read-only SQLite "Fallback Mapping DB" maps DOIs and ISBNs to file
+    # MD5s; a download API at FALLBACK_URL_1 (then _2, _3 if the first is
+    # offline) turns an MD5 into a download link. Used only when every other
+    # tier has failed or is very likely to fail. See README "Fallback service".
+    fallback_db_path: str = field(
+        default_factory=lambda: os.getenv("FALLBACK_DB_PATH", "").strip()
+    )
+    fallback_urls: list[str] = field(
+        default_factory=lambda: [
+            u.strip().rstrip("/") for u in (
+                os.getenv("FALLBACK_URL_1", ""), os.getenv("FALLBACK_URL_2", ""),
+                os.getenv("FALLBACK_URL_3", ""),
+            ) if u.strip()
+        ]
+    )
+    fallback_api_path: str = field(
+        default_factory=lambda: os.getenv("FALLBACK_API_PATH", "/dyn/api/fast_download.json").strip()
+    )
+    fallback_api_key: str = field(
+        default_factory=lambda: os.getenv("FALLBACK_API_KEY", "").strip()
+    )
+    # Every request to the fallback URLs and their download links goes
+    # through this proxy when set (http://, https:// or socks5://).
+    fallback_proxy_url: str = field(
+        default_factory=lambda: os.getenv("FALLBACK_PROXY_URL", "").strip()
+    )
+    # Formats tried, most machine-readable first. Others are listed by the
+    # lookup tool but never downloaded automatically.
+    fallback_formats: list[str] = field(
+        default_factory=lambda: [
+            f.strip().lower() for f in os.getenv("FALLBACK_FORMATS", "epub,pdf").split(",") if f.strip()
+        ]
+    )
+    # Use the fallback before the slow browser tiers when those are very
+    # likely to fail (a book, or a closed paper with no institutional proxy).
+    fallback_early: bool = field(
+        default_factory=lambda: os.getenv("FALLBACK_EARLY", "true").lower()
+        in ("true", "1", "yes")
+    )
+    # Downloads attempted per request (each may count against an allowance).
+    # Files from the fallback service are not auto-imported into Zotero
+    # unless this is set (AUTO_IMPORT_TO_ZOTERO must also be on).
+    fallback_auto_import: bool = field(
+        default_factory=lambda: os.getenv("FALLBACK_AUTO_IMPORT", "false").lower()
+        in ("true", "1", "yes")
+    )
+    fallback_max_downloads: int = field(
+        default_factory=lambda: max(1, int(os.getenv("FALLBACK_MAX_DOWNLOADS", "2")))
+    )
+
+    # ── Google Books (opt-in book search, ISBN metadata) ─────────────
+    google_books_api_key: str = field(
+        default_factory=lambda: os.getenv("GOOGLE_BOOKS_API_KEY", "").strip()
+    )
+    # Defaults to on when a key is set; the API also answers without one,
+    # at a much lower daily quota.
+    google_books_enabled: bool = field(
+        default_factory=lambda: os.getenv(
+            "GOOGLE_BOOKS_ENABLED", "true" if os.getenv("GOOGLE_BOOKS_API_KEY", "").strip() else "false",
+        ).lower() in ("true", "1", "yes")
+    )
+
     # ── Web search fallback ──────────────────────────────────────────
     # Serper.dev: Google results. 2,500 free queries (no CC), then $1/1K.
     serper_api_key: str = field(

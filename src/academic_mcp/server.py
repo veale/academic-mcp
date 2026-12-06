@@ -623,12 +623,18 @@ TOOLS = [
             "Get the full text of a paper for analysis. Checks Zotero first, "
             "then tries open-access sources, stealth browser, and institutional proxy. "
             "After the first fetch, text is cached locally — subsequent calls are instant.\n\n"
-            "Simplest: pass ref= with whatever you have (DOI, Zotero key, citekey, URL, "
-            "SSRN/arXiv id, or title + author). Also accepts any of: doi, zotero_key (for Zotero-only "
-            "items without a DOI), or url (for items visible on the web but without a DOI — "
-            "typical for theses, reports, working papers, institutional documents). "
+            "Simplest: pass ref= with whatever you have (DOI, ISBN, Zotero key, citekey, URL, "
+            "SSRN/arXiv id, or title + author). Also accepts any of: doi, isbn (a whole BOOK by "
+            "ISBN-10 or ISBN-13 — search results show ISBNs for books and chapters), zotero_key "
+            "(for Zotero-only items without a DOI), or url (for items visible on the web but "
+            "without a DOI — typical for theses, reports, working papers, institutional documents). "
             "When multiple are provided, DOI wins. search_papers results now include a url "
             "field when no DOI is available.\n\n"
+            "BOOKS: fetch_fulltext(isbn=...) reads the library copy first, then open-access "
+            "copies of the book (via its DOI), then — if configured — a last-resort fallback "
+            "service; the long text is navigable with sections/search_in_article like any "
+            "article. A chapter DOI with no chapter copy anywhere may return the whole volume "
+            "(cached as 'isbn:<13 digits>', flagged whole_volume).\n\n"
             "DEFAULT WORKFLOW (mode='sections' — the default):\n"
             "1. Call with no mode argument — returns headings with TF-IDF keywords "
             "revealing what each section discusses.\n"
@@ -658,7 +664,8 @@ TOOLS = [
                         "first: a DOI (any case, doi: or doi.org form), Zotero item key, "
                         "zotero:// link, Better BibTeX citekey, URL, SSRN id ('SSRN 3867634'), "
                         "arXiv id ('2501.01234'), or a title, optionally with the first author's "
-                        "surname and year ('Making Standards Stick Sandholtz 2012'). When "
+                        "surname and year ('Making Standards Stick Sandholtz 2012'), or an ISBN "
+                        "('ISBN 978-0-19-881874-9'). When "
                         "several different library items match a title, they are listed with "
                         "their keys instead of guessing. Use this OR doi/zotero_key/url."
                     ),
@@ -666,6 +673,21 @@ TOOLS = [
                 "doi": {
                     "type": "string",
                     "description": "DOI of the paper (from search_papers results)",
+                },
+                "isbn": {
+                    "type": "string",
+                    "description": (
+                        "ISBN-10 or ISBN-13 of a book (hyphens tolerated). Reads the whole book: "
+                        "Zotero copy first, then open-access copies, then the fallback service."
+                    ),
+                },
+                "fallback_file": {
+                    "type": "string",
+                    "description": (
+                        "MD5 of a specific file listed by fallback_lookup, with doi or isbn: read "
+                        "that copy instead of the automatically chosen one (another edition, "
+                        "format or scan). Replaces the cached text for that identifier."
+                    ),
                 },
                 "zotero_key": {
                     "type": "string",
@@ -1585,7 +1607,8 @@ TOOLS = [
         description=(
             "Check that each retrieval pathway still works by asking it a question with a "
             "known answer: Crossref, OpenAlex, Semantic Scholar, Unpaywall, scite, Primo, "
-            "CORE, HeinOnline (through the library proxy), Overton, the Zotero Web API and "
+            "CORE, HeinOnline (through the library proxy), Overton, Google Books, the Zotero Web API, the "
+            "fallback service (Mapping DB and Fallback URLs, nothing downloaded) and "
             "the Scrapling browser. full=true also downloads a CORE full text and a "
             "subscription PDF through the proxied browser (about 30 s more). Use it when "
             "results look thin, to tell 'nothing exists' from 'a source is down'. A daily "
@@ -1602,6 +1625,64 @@ TOOLS = [
         },
         annotations={"readOnlyHint": True},
     ),
+    Tool(
+        name="search_books",
+        description=(
+            "Search Google Books for BOOKS (monographs, edited volumes, textbooks, older and "
+            "public-domain works) — a separate, opt-in search: search_papers covers articles and "
+            "only some books, and Google's ranking (every edition and reprint) does not mix with "
+            "it, so run both when a question needs books as well as articles. Design the query "
+            "for books: a topic phrase plus fielded filters (title, author, subject, publisher). "
+            "Editions sharing an ISBN are merged. Each hit shows its ISBN, whether it is in "
+            "the Zotero library, and how to read it: fetch_fulltext(isbn=...) tries the library "
+            "copy, open-access copies, then the fallback service if configured. Public-domain "
+            "volumes without an ISBN are read with fetch_fulltext(url=<download link>)."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Free-text topic, e.g. 'platform regulation europe'."},
+                "title": {"type": "string", "description": "Words that must be in the title (intitle:)."},
+                "author": {"type": "string", "description": "Author name (inauthor:)."},
+                "subject": {"type": "string", "description": "Subject category, e.g. 'Law' (subject:)."},
+                "publisher": {"type": "string", "description": "Publisher (inpublisher:)."},
+                "isbn": {"type": "string", "description": "Look up one ISBN."},
+                "start_year": {"type": "integer"},
+                "end_year": {"type": "integer"},
+                "language": {"type": "string", "description": "Two-letter language code, e.g. 'en'."},
+                "free_only": {"type": "boolean", "default": False,
+                              "description": "Only free (mostly public-domain) e-books."},
+                "order": {"type": "string", "enum": ["relevance", "newest"], "default": "relevance"},
+                "limit": {"type": "integer", "default": 15, "minimum": 1, "maximum": 40},
+            },
+            "additionalProperties": False,
+        },
+        annotations={"readOnlyHint": True},
+    ),
+    Tool(
+        name="fallback_lookup",
+        description=(
+            "List the files the fallback service holds for a DOI or ISBN, without downloading "
+            "anything: format, size, listed title/author/year/language, and whether the "
+            "listing flags problems. fetch_fulltext uses this service automatically as a last "
+            "resort and picks the most machine-readable copy (EPUB, then PDF) whose title "
+            "matches; use this tool when that choice was the wrong edition or scan, then call "
+            "fetch_fulltext(doi|isbn=..., fallback_file=<md5>). A match on the identifier does "
+            "not guarantee the same edition."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "identifier": {"type": "string", "description": "A DOI or an ISBN-10/13."},
+                "kind": {"type": "string", "enum": ["doi", "isbn"],
+                         "description": "Optional; detected from the identifier when omitted."},
+                "format": {"type": "string", "description": "Only this format, e.g. 'pdf' or 'epub'."},
+            },
+            "required": ["identifier"],
+            "additionalProperties": False,
+        },
+        annotations={"readOnlyHint": True},
+    ),
 ]
 
 
@@ -1609,9 +1690,16 @@ TOOLS = [
 async def list_tools() -> list[Tool]:
     # search_policy needs a personal Overton key; hide it rather than offer a
     # tool that can only fail.
-    if overton.available():
-        return TOOLS
-    return [t for t in TOOLS if t.name != "search_policy"]
+    from . import fallback_service
+    hidden = set()
+    if not overton.available():
+        hidden.add("search_policy")
+    if not fallback_service.db_available():
+        hidden.add("fallback_lookup")
+    from . import google_books
+    if not google_books.available():
+        hidden.add("search_books")
+    return [t for t in TOOLS if t.name not in hidden]
 
 
 # ---------------------------------------------------------------------------
@@ -1711,6 +1799,10 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> Any:
         elif name == "get_feedback":
             item = await asyncio.to_thread(feedback.get, arguments["id"])
             return _json_result(item or {"error": "not_found", "id": arguments["id"]})
+        elif name == "search_books":
+            return await _handle_search_books(arguments)
+        elif name == "fallback_lookup":
+            return await _handle_fallback_lookup(arguments)
         elif name == "source_health":
             from . import source_health
             results = await source_health.run(
@@ -2186,6 +2278,9 @@ def _render_search_hit(i: int, r, current_year: int) -> str:
         text += f"    In book: {r.container_title}\n"
     if r.doi:
         text += f"    DOI: {r.doi}\n"
+    if r.isbns:
+        _isbn_label = "ISBN" if _wt in ("book", "edited-book", "monograph", "reference-book") else "Volume ISBN"
+        text += f"    {_isbn_label}: {', '.join(r.isbns[:3])}\n"
     if r.policy_citations:
         text += f"    Policy: cited by {r.policy_citations} policy document(s) (Overton)\n"
     text += f"    Sources: {', '.join(r.found_in)}\n"
@@ -2253,6 +2348,11 @@ def _render_search_hit(i: int, r, current_year: int) -> str:
             f"No DOI, but in Zotero. Call fetch_fulltext(zotero_key=\"{r.zotero_key}\", "
             "mode=\"sections\") to read the library copy."
         )
+    elif r.isbns:
+        text += (
+            f"No DOI, but an ISBN. Call fetch_fulltext(isbn=\"{r.isbns[0]}\", mode=\"sections\") "
+            "to read the whole book."
+        )
     elif r.url:
         text += (
             f"No DOI, but URL available. "
@@ -2290,6 +2390,11 @@ def _render_search_hit(i: int, r, current_year: int) -> str:
             "the individual chapters (each has its own DOI and can be fetched separately). "
             "Prefer this to fetching the whole book — chapter PDFs are usually the only "
             "thing publishers host, and sectioning works much better per-chapter."
+        )
+    if r.isbns and (r.doi or (r.in_zotero and r.zotero_key)):
+        text += (
+            f"\n    ⇢ Whole {'book' if _wt in ('book', 'edited-book', 'monograph', 'reference-book') else 'volume'}: "
+            f"fetch_fulltext(isbn=\"{r.isbns[0]}\")."
         )
     text += "\n\n"
     return text
@@ -2506,6 +2611,19 @@ async def _handle_get_paper(args: dict) -> list[TextContent]:
             f"→ List chapters: get_book_chapters(doi=\"{doi}\") — fetch individual "
             "chapters rather than the whole book PDF.\n"
         )
+    if (oa_type in _CHAPTER_TYPES or oa_type in _BOOK_TYPES or oa_type.startswith("proceedings")) \
+            and doi.startswith("10."):
+        try:
+            from . import fallback_service
+            work = await apis.crossref_work(doi) or {}
+            isbns = [i for i in dict.fromkeys(
+                fallback_service.normalize_isbn(x) for x in work.get("ISBN") or []) if i]
+        except Exception:
+            isbns = []
+        if isbns:
+            text += (f"ISBN{'s' if len(isbns) > 1 else ''}: {', '.join(isbns[:3])}\n"
+                     f"→ Whole {'book' if oa_type in _BOOK_TYPES else 'volume'}: "
+                     f"fetch_fulltext(isbn=\"{isbns[0]}\")\n")
 
     if info.pdf_urls:
         text += "\nAvailable PDF URLs:\n"
@@ -2889,6 +3007,7 @@ async def _handle_get_book_chapters(args: dict) -> list[TextContent]:
         lines.append(f"  Book: {result.book_title}")
     if result.isbns:
         lines.append(f"  ISBN: {', '.join(result.isbns)}")
+        lines.append(f"  → Whole book: fetch_fulltext(isbn=\"{result.isbns[0]}\")")
     lines.append("=" * 60)
     lines.append("")
 
@@ -2897,8 +3016,8 @@ async def _handle_get_book_chapters(args: dict) -> list[TextContent]:
             "No chapters found in Crossref for this volume.\n\n"
             "Likely causes: the book is not registered at the chapter level "
             "(common for older/trade books), or Crossref does not have complete "
-            "coverage for this publisher. You can still fetch the main work via "
-            "fetch_fulltext if a full-book PDF exists."
+            "coverage for this publisher. You can still read the whole book with "
+            "fetch_fulltext(isbn=...) or fetch_fulltext(doi=...)."
         )
         return [TextContent(type="text", text="\n".join(lines))]
 
@@ -3244,7 +3363,9 @@ async def _handle_fetch_pdf(args: dict) -> list[TextContent]:
             zotero_key=args.get("zotero_key"),
             url=args.get("url"),
             ref=args.get("ref"),
+            isbn=args.get("isbn"),
         ),
+        fallback_file=args.get("fallback_file"),
         mode=args.get("mode", "sections"),
         section=args.get("section"),
         range_start=args.get("range_start"),
@@ -3258,6 +3379,122 @@ async def _handle_fetch_pdf(args: dict) -> list[TextContent]:
     if note and out:
         out[-1] = TextContent(type="text", text=out[-1].text + "\n\n" + note)
     return out
+
+
+async def _handle_search_books(args: dict) -> list[TextContent]:
+    from . import fallback_service, google_books
+
+    q = google_books.build_query(
+        args.get("query") or "", title=args.get("title") or "", author=args.get("author") or "",
+        subject=args.get("subject") or "", publisher=args.get("publisher") or "",
+        isbn=args.get("isbn") or "",
+    )
+    if not q:
+        return [TextContent(type="text", text="search_books needs a query or at least one of title, author, subject, publisher, isbn.")]
+    try:
+        page = await google_books.search(
+            q, limit=int(args.get("limit") or 15),
+            start_year=args.get("start_year"), end_year=args.get("end_year"),
+            language=args.get("language") or None, free_only=bool(args.get("free_only")),
+            order=args.get("order") or "relevance",
+        )
+    except Exception as exc:
+        return [TextContent(type="text", text=f"Google Books search failed: {exc}")]
+    books = page["results"]
+    if not books:
+        return [TextContent(type="text", text=f"No books found for {q!r}.")]
+
+    sem = asyncio.Semaphore(4)
+
+    async def enrich(book: dict) -> None:
+        book["zotero_key"] = None
+        book["fallback_files"] = 0
+        async with sem:
+            for isbn in book["isbns"]:
+                try:
+                    item = await zotero_sqlite.search_by_isbn(isbn)
+                except Exception:
+                    item = None
+                if item is not None:
+                    book["zotero_key"] = item.key
+                    break
+            if fallback_service.db_available():
+                for isbn in book["isbns"]:
+                    found = await fallback_service.lookup(isbn, "isbn")
+                    book["fallback_files"] += len(fallback_service.rank(found.files))
+
+    await asyncio.gather(*(enrich(b) for b in books))
+
+    lines = [f"Google Books: {len(books)} book(s) shown for {q!r} "
+             f"(about {page['total']} volumes matched; editions sharing an ISBN merged).\n"]
+    for i, b in enumerate(books, 1):
+        badges = ["BOOK"]
+        if b["zotero_key"]:
+            badges.append("★ IN ZOTERO")
+        if b["public_domain"]:
+            badges.append("PUBLIC DOMAIN")
+        lines.append(f"[{i}] {b['title']}  [{', '.join(badges)}]")
+        lines.append(f"    Authors: {_authors_str(b['authors']) if b['authors'] else 'unknown'}")
+        pub = ", ".join(x for x in (b["publisher"], b["published"]) if x)
+        extra = " · ".join(x for x in (
+            pub, f"{b['pages']} pp" if b["pages"] else "", b["language"], ", ".join(b["categories"][:2]),
+        ) if x)
+        if extra:
+            lines.append(f"    {extra}")
+        if b["isbns"]:
+            lines.append(f"    ISBN: {', '.join(b['isbns'][:3])}")
+        blurb = b["snippet"] or b["description"]
+        if blurb:
+            lines.append(f"    {blurb[:300] + ('...' if len(blurb) > 300 else '')}")
+        if b["zotero_key"]:
+            lines.append(f"    → In your library: fetch_fulltext(zotero_key=\"{b['zotero_key']}\")")
+        elif b["isbns"]:
+            note = (f" — the fallback service lists {b['fallback_files']} readable file(s)"
+                    if b["fallback_files"] else "")
+            lines.append(f"    → fetch_fulltext(isbn=\"{b['isbns'][0]}\") reads the whole book "
+                         f"(library, open copies, then fallback){note}")
+        elif b["downloads"].get("pdf"):
+            lines.append(f"    → Public-domain PDF: fetch_fulltext(url=\"{b['downloads']['pdf']}\")")
+        else:
+            lines.append(f"    → No ISBN; Google Books page: {b['info_link']}")
+        lines.append("")
+    return [TextContent(type="text", text="\n".join(lines))]
+
+
+async def _handle_fallback_lookup(args: dict) -> list[TextContent]:
+    from . import fallback_service
+
+    found = await fallback_service.lookup(
+        args.get("identifier") or "", args.get("kind"), args.get("format"))
+    if found.error:
+        return [TextContent(type="text", text=f"fallback_lookup: {found.error}")]
+    ident = f"{found.kind}=\"{found.normalized_identifier}\""
+    if not found.files:
+        return [TextContent(type="text", text=(
+            f"No files listed for {found.kind.upper()} {found.normalized_identifier}"
+            + (f" in format {args.get('format')}" if args.get("format") else "") + "."))]
+    order = {f["md5"]: i for i, f in enumerate(fallback_service.rank(found.files))}
+    files = sorted(found.files, key=lambda f: order.get(f["md5"], len(order)))
+    lines = [f"{found.candidate_count} file(s) for {found.kind.upper()} {found.normalized_identifier}, "
+             "best first (★ = would be tried automatically):\n"]
+    for f in files:
+        size = f"{f['size_bytes'] / 1e6:.1f} MB" if f["size_bytes"] else "size unknown"
+        flags = []
+        if f["has_problems"]:
+            flags.append("listing flags problems")
+        if not f["readable"]:
+            flags.append("format not readable here")
+        lang = ", ".join(f["languages"]) or "?"
+        lines.append(
+            f"{'★' if f['md5'] in order else ' '} {f['md5']}  {f['format'] or '?'}  {size}  "
+            f"[{lang}] {f['year'] or ''}\n    {f['title'][:160]}"
+            + (f" — {f['author'][:100]}" if f["author"] else "")
+            + (f"\n    ({'; '.join(flags)})" if flags else "")
+        )
+    lines.append(f"\n→ fetch_fulltext({ident}, fallback_file=\"<md5>\") reads a chosen copy.")
+    if not fallback_service.api_configured():
+        lines.append("Note: no Fallback URL/key is configured, so files cannot be downloaded here.")
+    return [TextContent(type="text", text="\n".join(lines))]
 
 
 async def _heinonline_save_note(article, save: bool) -> str:

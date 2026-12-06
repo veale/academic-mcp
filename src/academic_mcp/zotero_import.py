@@ -1370,6 +1370,8 @@ def enqueue_zotero_import(
         return
     if not _is_web_fetched(cached_article.source):
         return
+    if (cached_article.source or "").lower().startswith("fallback") and not config.fallback_auto_import:
+        return
     if not _identity_verified(cached_article):
         return
     if pdf_path is not None and not pdf_path.exists():

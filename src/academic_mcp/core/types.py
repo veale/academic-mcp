@@ -73,6 +73,9 @@ class SearchHit(BaseModel):
     url: str | None = None
     work_type: str | None = None
     container_title: str | None = None
+    # ISBN-13s of the book (or of the volume a chapter/proceedings paper is
+    # in), for fetch_fulltext(isbn=...).
+    isbns: list[str] = Field(default_factory=list)
     # Free-text legal citation line (cases/legislation/bills) shown before the
     # abstract; empty for non-legal items.
     reference_note: str | None = None
@@ -255,6 +258,9 @@ class ArticleId(BaseModel):
     doi: str | None = None
     zotero_key: str | None = None
     url: str | None = None
+    # A book by ISBN (10 or 13, hyphens tolerated): the library copy, else
+    # the fallback service.
+    isbn: str | None = None
     # Any identifier or a title; resolved by core.refs into the fields above.
     ref: str | None = None
 

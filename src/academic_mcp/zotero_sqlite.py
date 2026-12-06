@@ -735,6 +735,54 @@ async def search_by_doi(doi: str) -> Optional[ZoteroItem]:
         await conn.close()
 
 
+def _isbn10_of(isbn13: str) -> str | None:
+    if not isbn13.startswith("978") or len(isbn13) != 13:
+        return None
+    core = isbn13[3:12]
+    check = (11 - sum((10 - i) * int(c) for i, c in enumerate(core)) % 11) % 11
+    return core + ("X" if check == 10 else str(check))
+
+
+async def search_by_isbn(isbn13: str) -> Optional[ZoteroItem]:
+    """The library's best copy of the book with this (normalised) ISBN-13.
+
+    Zotero's ISBN field is free text, often hyphenated and holding several
+    ISBNs (print, e-book, ISBN-10), so candidates are matched on the digits
+    and confirmed by parsing the field.
+    """
+    if not sqlite_config.available or not isbn13:
+        return None
+    from .fallback_service import isbns_in
+
+    forms = [f for f in (isbn13, _isbn10_of(isbn13)) if f]
+    conn = await _get_connection()
+    try:
+        fid = await _get_field_id(conn, "ISBN")
+        if fid is None:
+            return None
+        ids: list[int] = []
+        for form in forms:
+            cursor = await conn.execute("""
+                SELECT id.itemID, idv.value FROM itemData id
+                JOIN itemDataValues idv ON id.valueID = idv.valueID
+                WHERE id.fieldID = ?
+                  AND UPPER(REPLACE(REPLACE(idv.value, '-', ''), ' ', '')) LIKE ?
+                  AND id.itemID NOT IN (SELECT itemID FROM deletedItems)
+            """, (fid, f"%{form}%"))
+            for row in await cursor.fetchall():
+                if isbn13 in isbns_in(row["value"]):
+                    ids.append(row["itemID"])
+        if not ids:
+            return None
+        ranked = await _rank_items(conn, ids)
+        return ranked[0][0] if ranked else None
+    except Exception as e:
+        logger.warning("SQLite ISBN lookup failed: %s", e)
+        return None
+    finally:
+        await conn.close()
+
+
 async def _pdf_attachments(conn: aiosqlite.Connection, item_id: int) -> list[dict]:
     """Non-trashed PDF attachments of *item_id*, oldest first."""
     cursor = await conn.execute("""

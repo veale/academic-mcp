@@ -23,6 +23,7 @@ from .. import (
     apis,
     content_extractor,
     core_api,
+    fallback_service,
     identity,
     pdf_extractor,
     pdf_work,
@@ -73,6 +74,10 @@ class _FetchContext:
         # Zotero attachments created by this server's auto-import are subject
         # to the same rejection rule as web sources.
         self.zotero_untrusted = False
+        # Fallback-service files already tried in this request (MD5s), and
+        # the service's last refusal, for the failure message.
+        self.fallback_tried: set[str] = set()
+        self.fallback_error = ""
 
 
 _ctx: contextvars.ContextVar[_FetchContext | None] = contextvars.ContextVar(
@@ -120,7 +125,10 @@ def _is_zotero_source(source: str) -> bool:
     return (source or "").lower().startswith(("zotero_", "sqlite_"))
 
 
-_SEARCH_DERIVED_SOURCES = ("web_search", "core.ac.uk", "core_source_url", "heinonline", "primo_free")
+# "fallback": the Mapping DB matches identifiers, not editions or scans.
+_SEARCH_DERIVED_SOURCES = (
+    "web_search", "core.ac.uk", "core_source_url", "heinonline", "primo_free", "fallback",
+)
 
 
 _HTML_SOURCES = ("html_extraction", "desktop_browser_html", "ssrn_cookies_html")
@@ -593,13 +601,22 @@ def _accept_text(
     pdf_path: str | None = None,
     page_title: str = "",
     page_doi: str = "",
+    gate_doi: str | None = None,
+    extra_warnings: list[str] | None = None,
 ) -> "text_cache.CachedArticle | None":
-    """Gate extracted (non-PDF) text and cache it, or return None when rejected."""
+    """Gate extracted (non-PDF) text and cache it, or return None when rejected.
+
+    *gate_doi* overrides the DOI the text is checked against (the cache key
+    may be a synthetic ``zotero:``/``url:``/``isbn:`` key, or a whole book
+    stored for one of its chapters).
+    """
     check, warnings, rejected = _gate(
-        raw_text, source, page_title=page_title, page_doi=page_doi, requested_doi=doi,
+        raw_text, source, page_title=page_title, page_doi=page_doi,
+        requested_doi=gate_doi if gate_doi is not None else (doi if _is_real_doi(doi) else ""),
     )
     if rejected:
         return None
+    warnings = list(warnings) + list(extra_warnings or [])
     return text_cache.put_cached(
         doi, raw_text, source,
         sections=sections,
@@ -1075,6 +1092,9 @@ async def _cache_pdf_and_return(
     section_name: str | None,
     range_start: int | None,
     range_end: int | None,
+    gate_doi: str | None = None,
+    extra_metadata: dict | None = None,
+    extra_warnings: list[str] | None = None,
 ) -> FetchedArticle | None:
     """Extract PDF text, write to article cache, apply mode filter, and return.
 
@@ -1133,8 +1153,10 @@ async def _cache_pdf_and_return(
 
     check, warnings, rejected = _gate(
         raw_text, source, pdf_title=str(_pdf_info.get("title") or ""),
-        pages=_pages if isinstance(_pages, int) else None, requested_doi=doi if _is_real_doi(doi) else "",
+        pages=_pages if isinstance(_pages, int) else None,
+        requested_doi=gate_doi if gate_doi is not None else (doi if _is_real_doi(doi) else ""),
     )
+    warnings = list(warnings) + list(extra_warnings or [])
     if result.get("ocr"):
         warnings = list(warnings) + [
             f"ocr_text: the PDF had no usable text layer; this text was recognised by OCR from "
@@ -1152,7 +1174,7 @@ async def _cache_pdf_and_return(
         sections=result["sections"],
         section_detection=result.get("section_detection", "pdf_font_analysis"),
         word_count=len(raw_text.split()),
-        metadata=_provenance_metadata(pdf_meta, check, warnings),
+        metadata={**_provenance_metadata(pdf_meta, check, warnings), **(extra_metadata or {})},
         pdf_path=str(pdf_source) if isinstance(pdf_source, Path) else None,
     )
 
@@ -1301,6 +1323,305 @@ def _ssrn_doi_for_url(url: str) -> str | None:
 # Main fetch pipeline
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Fallback service (last resort, by DOI or ISBN)
+# ---------------------------------------------------------------------------
+
+_BOOKISH = ("book", "monograph", "edited-book", "reference-book", "book-set", "book-series")
+_VOLUME_PARTS = ("book-chapter", "book-section", "book-part", "reference-entry",
+                 "proceedings-article", "proceedings")
+
+
+def _is_bookish(work_type: str | None) -> bool:
+    return (work_type or "").lower() in _BOOKISH
+
+
+async def _fallback_candidates(doi: str, cite_meta: dict) -> list[dict]:
+    """Mapping-DB entries for *doi*; for a chapter or proceedings paper with
+    none of its own, the volume's (by ISBN). Never raises."""
+    if not fallback_service.db_available():
+        return []
+    try:
+        asyncio.get_running_loop().create_task(fallback_service.warm())
+        found = await fallback_service.lookup(doi, "doi")
+        if found.files:
+            return [{"key": doi, "lookup": found, "volume": None}]
+        work = await apis.crossref_work(doi) or {}
+        ctype = (work.get("type") or "").lower()
+        isbns = [i for i in dict.fromkeys(
+            fallback_service.normalize_isbn(x) for x in (work.get("ISBN") or [])) if i]
+        out = []
+        for isbn in isbns:
+            found = await fallback_service.lookup(isbn, "isbn")
+            if not found.files:
+                continue
+            if ctype in _BOOKISH:
+                # The DOI is the book itself.
+                out.append({"key": doi, "lookup": found, "volume": None})
+            elif ctype in _VOLUME_PARTS:
+                record = await apis.crossref_isbn_record(isbn) or {}
+                out.append({"key": f"isbn:{isbn}", "lookup": found, "volume": {
+                    "isbn": isbn,
+                    "title": record.get("title") or (work.get("container-title") or [""])[0],
+                    "authors": record.get("authors") or [],
+                    "doi": record.get("doi") or "",
+                    "part_doi": doi,
+                    "part_title": cite_meta.get("title") or (work.get("title") or [""])[0],
+                }})
+        return out
+    except Exception as exc:
+        logger.warning("Fallback lookup for %s failed: %s", doi, exc)
+        return []
+
+
+def _fallback_expected_to_fail(doi: str, candidate_urls: list, use_proxy: bool,
+                               work_type: str | None) -> bool:
+    """No open copy is known, and the remaining tiers rarely deliver one:
+    a whole book (publishers sell those per chapter), or any closed work
+    when no institutional proxy is configured."""
+    if not config.fallback_early or candidate_urls or doi.startswith("10.2139/"):
+        return False
+    return _is_bookish(work_type) or not (use_proxy and config.gost_proxy_url)
+
+
+def _fallback_stop(reason: str) -> bool:
+    """A refusal that will repeat for every file (key, membership, allowance)."""
+    low = reason.lower()
+    return any(w in low for w in ("key", "member", "limit", "quota", "allowance", "exceeded",
+                                  "no fallback url"))
+
+
+async def _read_fallback_file(
+    path: Path, kind: str, key: str, info: dict, gate_doi: str | None,
+    pages_str, mode, section_name, range_start, range_end, volume: dict | None,
+) -> FetchedArticle | None:
+    meta = {
+        "fallback_md5": info["md5"],
+        "fallback_format": kind,
+        "fallback_listed_title": info.get("title") or "",
+        "fallback_listed_year": info.get("year") or "",
+    }
+    warnings = []
+    if volume:
+        meta.update({"whole_volume": True, "part_doi": volume["part_doi"],
+                     "part_title": volume.get("part_title") or "", "isbn": volume["isbn"]})
+        warnings.append(
+            f"whole_volume: this is the complete volume (ISBN {volume['isbn']}) containing "
+            f"'{(volume.get('part_title') or volume['part_doi'])[:120]}'; locate it with "
+            f"mode='sections' or search_in_article(doi='{key}', ...)"
+        )
+    if kind == "epub":
+        warnings.append("no_page_numbers: EPUB text has no printed page numbers; cite by chapter or section")
+    source = f"fallback ({kind})"
+    if kind == "pdf":
+        # Always gate the whole file first: a page-range read skips the gate.
+        result = await _cache_pdf_and_return(
+            path, key, source, None, mode, section_name, range_start, range_end,
+            gate_doi=gate_doi, extra_metadata=meta, extra_warnings=warnings,
+        )
+        if result is not None and pages_str:
+            result = await _cache_pdf_and_return(
+                path, key, source, pages_str, mode, section_name, range_start, range_end,
+            )
+        return result
+    from . import documents
+    try:
+        converted = await documents.convert(documents.Download(kind="epub", path=path, via="fallback"))
+    except Exception as exc:
+        logger.warning("Could not convert fallback EPUB %s: %s", info["md5"], exc)
+        return None
+    cached = _accept_text(
+        key, converted.text, source, sections=converted.sections,
+        section_detection=converted.section_detection, metadata=meta,
+        gate_doi=gate_doi, extra_warnings=warnings,
+    )
+    if cached is None:
+        _discard_rejected_pdf(path)
+        return None
+    cached.metadata["epub_path"] = str(path)
+    return _apply_mode_filter(cached, mode, section_name, range_start, range_end)
+
+
+async def _fallback_tier(
+    candidates: list[dict], doi: str, pages_str, mode, section_name, range_start, range_end,
+    *, only_md5: str | None = None,
+) -> FetchedArticle | None:
+    """Download and read the best listed copy; None when none passes."""
+    if not candidates or not fallback_service.api_configured():
+        return None
+    ctx = _current_ctx()
+    downloads = 0
+    for cand in candidates:
+        volume = cand["volume"]
+        key = cand["key"]
+        if volume:
+            cached = text_cache.get_cached(key)
+            if cached is not None:
+                return _apply_mode_filter(cached, mode, section_name, range_start, range_end)
+        # A whole volume is checked against the volume's own record.
+        outer_expected = ctx.expected
+        if volume:
+            ctx.expected = {}
+            _set_expected({"title": volume["title"], "authors": volume["authors"]})
+        expected_title = str(ctx.expected.get("title") or "")
+        gate_doi = volume["doi"] if volume else cand.get("gate_doi")
+        try:
+            files = cand["lookup"].files
+            ranked = ([f for f in files if f["md5"] == only_md5] if only_md5
+                      else fallback_service.rank(files, expected_title))
+            for info in ranked:
+                if info["md5"] in ctx.fallback_tried:
+                    continue
+                if downloads >= config.fallback_max_downloads:
+                    return None
+                ctx.fallback_tried.add(info["md5"])
+                downloads += 1
+                path, kind, detail = await fallback_service.download(info["md5"])
+                pdf_fetcher._note_attempt(
+                    f"fallback file {info['md5'][:8]}… ({info['format'] or '?'})", "fallback service",
+                    detail if not path else f"got {detail}")
+                if not path:
+                    ctx.fallback_error = detail
+                    if _fallback_stop(detail):
+                        return None
+                    continue
+                result = await _read_fallback_file(
+                    path, kind, key, info, gate_doi, pages_str, mode, section_name,
+                    range_start, range_end, volume,
+                )
+                if result is not None:
+                    logger.info("Fallback service supplied %s (%s, %s)", key, kind, info["md5"])
+                    return result
+        finally:
+            if volume:
+                ctx.expected = outer_expected
+    return None
+
+
+def _fallback_failure_hint(candidates: list[dict]) -> str:
+    ctx = _current_ctx()
+    if ctx.fallback_error:
+        return f"\nFallback service: {ctx.fallback_error}\n"
+    if candidates and not fallback_service.api_configured():
+        n = sum(c["lookup"].candidate_count for c in candidates)
+        return f"\nFallback Mapping DB lists {n} file(s) for this work, but no Fallback URL/key is configured.\n"
+    return ""
+
+
+async def _google_books_record(isbn: str) -> dict | None:
+    from .. import google_books
+    if not google_books.available():
+        return None
+    try:
+        return await google_books.by_isbn(isbn)
+    except Exception as exc:
+        logger.info("Google Books ISBN lookup failed for %s: %s", isbn, exc)
+        return None
+
+
+async def _google_books_public_domain(
+    record: dict, key: str, mode, section_name, range_start, range_end, pages_str,
+) -> FetchedArticle | None:
+    """Google's own file of a public-domain volume (PDF first: page images
+    with a text layer; its EPUBs are often OCR text without structure)."""
+    url = (record.get("downloads") or {}).get("pdf")
+    if not url:
+        return None
+    path = await pdf_fetcher.fetch_direct(url)
+    if not path:
+        return None
+    result = await _cache_pdf_and_return(
+        path, key, "google_books_public_domain", None, mode, section_name, range_start, range_end,
+        extra_metadata={"google_books_id": record.get("id") or ""},
+    )
+    if result is not None and pages_str:
+        result = await _cache_pdf_and_return(
+            path, key, "google_books_public_domain", pages_str, mode, section_name, range_start, range_end)
+    return result
+
+
+async def _fetch_by_isbn(
+    isbn: str, mode, section_name, range_start, range_end, pages_str, use_proxy, only_md5=None,
+) -> FetchedArticle:
+    """Library copy first, then the fallback service, for a book by ISBN."""
+    from .types import ArticleId as _ArticleId
+    key = f"isbn:{isbn}"
+    item = await zotero_sqlite.search_by_isbn(isbn)
+    library_note = ""
+    if item is not None and not only_md5:
+        result = await _fetch_article(
+            _ArticleId(zotero_key=item.key), mode=mode, section=section_name,
+            range_start=range_start, range_end=range_end, use_proxy=use_proxy, pages=pages_str,
+        )
+        if not result.error:
+            result.metadata = {**(result.metadata or {}), "isbn": isbn, "resolved_via": "isbn"}
+            return result
+        library_note = f"Zotero item {item.key} has this ISBN but could not be read: {result.error}\n"
+    if item is not None:
+        _set_expected({"title": item.title,
+                       "authors": [c.lastName or c.firstName for c in item.creators]})
+    try:
+        record = await apis.crossref_isbn_record(isbn)
+    except Exception as exc:
+        logger.debug("Crossref ISBN lookup failed for %s: %s", isbn, exc)
+        record = None
+    if record:
+        _set_expected({"title": record["title"], "authors": record["authors"]})
+    if record and record.get("doi") and not only_md5:
+        # A book with a DOI goes through the whole DOI pipeline first: open
+        # copies (OAPEN, DOAB, repositories and publishers, as listed by
+        # OpenAlex and Unpaywall) come before the fallback service, which
+        # that pipeline also tries last.
+        result = await _fetch_article(
+            _ArticleId(doi=record["doi"]), mode=mode, section=section_name,
+            range_start=range_start, range_end=range_end, use_proxy=use_proxy, pages=pages_str,
+        )
+        if not result.error:
+            result.metadata = {**(result.metadata or {}), "isbn": isbn, "resolved_via": "isbn → doi"}
+            return result
+        library_note += f"Book DOI {record['doi']}: {result.error.splitlines()[0] if result.error else ''}\n"
+        result.metadata = {**(result.metadata or {}), "isbn": isbn}
+        result.error = (f"Could not retrieve the book with ISBN {isbn} ('{record['title'][:120]}', "
+                        f"DOI {record['doi']}).\n" + (result.error or ""))
+        return result
+    gb_record = None
+    if not record or not record.get("title"):
+        gb_record = await _google_books_record(isbn)
+        if gb_record:
+            _set_expected({"title": gb_record["title"], "authors": gb_record["authors"]})
+    if gb_record and gb_record.get("downloads") and not only_md5:
+        result = await _google_books_public_domain(
+            gb_record, key, mode, section_name, range_start, range_end, pages_str)
+        if result is not None:
+            result.metadata = {**(result.metadata or {}), "isbn": isbn}
+            return result
+    found = await fallback_service.lookup(isbn, "isbn")
+    if found.files and not _current_ctx().expected.get("title"):
+        # Nothing else knows this ISBN: check the file against its listing.
+        top = (fallback_service.rank(found.files) or found.files)[0]
+        _set_expected({"title": top["title"], "authors": [top["author"]] if top["author"] else []})
+    candidates = [{"key": key, "lookup": found, "volume": None}] if found.files else []
+    gate = (record or {}).get("doi") or ""
+    if candidates:
+        candidates[0]["gate_doi"] = gate
+    result = await _fallback_tier(candidates, key, pages_str, mode, section_name,
+                                  range_start, range_end, only_md5=only_md5)
+    if result is not None:
+        result.metadata = {**(result.metadata or {}), "isbn": isbn}
+        return result
+    title = _current_ctx().expected.get("title") or ""
+    reasons = [library_note] if library_note else []
+    if not fallback_service.db_available():
+        reasons.append("No Fallback Mapping DB is configured, and no other source retrieves books by ISBN.\n")
+    elif not found.files:
+        reasons.append("The Fallback Mapping DB lists no file for this ISBN.\n")
+    reasons.append(_fallback_failure_hint(candidates))
+    msg = (f"Could not retrieve the book with ISBN {isbn}" + (f" ('{title[:120]}')" if title else "")
+           + ".\n" + "".join(r for r in reasons if r)
+           + "→ If it has a DOI, try fetch_fulltext(doi=...); get_book_chapters(isbn=...) lists chapter DOIs.\n")
+    return FetchedArticle(doi=key, text="", source="", error=msg)
+
+
 async def _fetch_article(
     identifier: "ArticleId",
     mode: str = "sections",
@@ -1311,20 +1632,30 @@ async def _fetch_article(
     pages: str | None = None,
     source: str = "auto",
     _original_ssrn_doi: str | None = None,
+    fallback_file: str | None = None,
 ) -> FetchedArticle:
     """Full article retrieval pipeline.
 
     Tries (in order): article cache, Zotero, URL tier, SSRN remapping,
     external APIs (S2/OA/Unpaywall), direct HTTP, CORE.ac.uk, web search,
-    DOI landing page, proxied fetch, stealth browser, HeinOnline, SSRN cookies.
+    DOI landing page, proxied fetch, stealth browser, HeinOnline, SSRN cookies,
+    then the fallback service (earlier when the other tiers are very likely to
+    fail). An ISBN (``isbn``, carried as an ``isbn:<13 digits>`` key) is read
+    from the library copy, else from the fallback service.
     """
     from .types import ArticleId as _ArticleId  # local import avoids circular at module level
     use_proxy = use_proxy or (config.institutional_proxy_auto and bool(config.gost_proxy_url))
     zotero_key = (identifier.zotero_key or "").strip() or None
     doi = identifier.doi
     url = (identifier.url or "").strip() or None
+    if doi and doi.lower().startswith("isbn:"):
+        _isbn = fallback_service.normalize_isbn(doi[5:])
+        if not _isbn:
+            _msg = f"invalid_isbn: {doi[5:]!r} is not a valid ISBN (checksum failed)."
+            return FetchedArticle(doi="", text=_msg, error=_msg)
+        doi = f"isbn:{_isbn}"
     if not doi and not zotero_key and not url:
-        _msg = "fetch_fulltext requires at least one of 'doi', 'zotero_key', or 'url'."
+        _msg = "fetch_fulltext requires at least one of 'doi', 'isbn', 'zotero_key', or 'url'."
         return FetchedArticle(doi="", text=_msg, error=_msg)
     # Library-first resolution: item keys, zotero:// links, Better BibTeX
     # citekeys, and URLs of items already in Zotero all open the library copy.
@@ -1395,8 +1726,23 @@ async def _fetch_article(
     extraction = None
 
     # ── Cache read: fastest path — skip all network/PDF work ────────
-    # Bypassed when source='html' so the caller can force a fresh scrape.
-    cached_article = text_cache.get_cached(doi) if not force_html else None
+    # Bypassed when source='html' so the caller can force a fresh scrape, and
+    # when a specific fallback file was asked for.
+    if fallback_file and not doi.startswith("isbn:"):
+        if not _is_real_doi(doi):
+            _msg = "fallback_file needs a DOI or an ISBN."
+            return FetchedArticle(doi=doi, text=_msg, error=_msg)
+        _set_expected(await _expected_for(doi))
+        _cands = await _fallback_candidates(doi, dict(_current_ctx().expected))
+        _res = await _fallback_tier(_cands, doi, pages_str, mode, section_name,
+                                    range_start, range_end, only_md5=fallback_file.strip().lower())
+        if _res is not None:
+            return _res
+        _msg = (f"Fallback file {fallback_file} could not be read for {doi}: "
+                + (_current_ctx().fallback_error or "it is not listed for this DOI, or it failed the identity check")
+                + ". fallback_lookup lists the files.")
+        return FetchedArticle(doi=doi, text="", error=_msg, rejected_sources=list(_current_ctx().rejections))
+    cached_article = text_cache.get_cached(doi) if not (force_html or fallback_file) else None
     if cached_article:
         cached_article = await _revalidate_cached(cached_article, doi, zotero_key)
     if cached_article and not pages and (_looks_truncated(cached_article) or _needs_ocr_retry(cached_article)):
@@ -1517,6 +1863,22 @@ async def _fetch_article(
         )
         result.auto_import_status = zotero_import.get_auto_import_hint(doi)
         return result
+
+    if doi.startswith("isbn:"):
+        _lock = await _get_doi_lock(doi)
+        try:
+            async with _lock:
+                _c = text_cache.get_cached(doi) if not fallback_file else None
+                if _c is not None:
+                    return _apply_mode_filter(_c, mode, section_name, range_start, range_end)
+                return await _fetch_by_isbn(
+                    doi[5:], mode, section_name, range_start, range_end, pages_str, use_proxy,
+                    only_md5=fallback_file,
+                )
+        finally:
+            async with _doi_locks_lock:
+                if doi in _doi_locks and not _doi_locks[doi].locked():
+                    del _doi_locks[doi]
 
     # Reject force_html early if the stealth browser is not available
     if force_html and not config.use_stealth_browser:
@@ -1902,6 +2264,24 @@ async def _fetch_article(
                     if not cite_meta.get("title") and _current_ctx().expected.get("title"):
                         cite_meta.update({k: v for k, v in _current_ctx().expected.items() if v})
 
+                    # ── Fallback service: look up now, download last ────────
+                    # The Mapping DB read (and a check of which Fallback URL is
+                    # up) runs alongside the slower tiers; a file is downloaded
+                    # only when they fail, or straight away when they are very
+                    # likely to (a whole book, or a closed work with no proxy).
+                    _fb_task = None
+                    if fallback_service.db_available() and _is_real_doi(doi) and not force_html:
+                        _fb_task = asyncio.create_task(_fallback_candidates(doi, dict(cite_meta)))
+                        _work_type = (oa_paper or {}).get("type") or (
+                            ((s2_paper or {}).get("publicationTypes") or [None])[0])
+                        if result is None and _fallback_expected_to_fail(
+                            doi, candidate_urls, use_proxy, _work_type,
+                        ):
+                            logger.info("No open copy of %s and later tiers unlikely; trying fallback first", doi)
+                            result = await _fallback_tier(
+                                await _fb_task, doi, pages_str, mode, section_name, range_start, range_end,
+                            )
+
                     # ── Step 2: Direct HTTP on candidate URLs (fast; handles arXiv/OA) ──
                     config.evict_cache_lru()
                     for candidate in candidate_urls:
@@ -2180,6 +2560,15 @@ async def _fetch_article(
                                             _cached_art, mode, section_name, range_start, range_end
                                         )
 
+                    # ── Step 9: Fallback service (last resort) ───────────────────────
+                    _fb_candidates: list[dict] = []
+                    if _fb_task is not None:
+                        _fb_candidates = await _fb_task
+                        if result is None:
+                            result = await _fallback_tier(
+                                _fb_candidates, doi, pages_str, mode, section_name, range_start, range_end,
+                            )
+
                     # ── Failure ──────────────────────────────────────────────────────
                     if result is None:
                         _original_doi = _original_ssrn_doi or doi
@@ -2260,6 +2649,9 @@ async def _fetch_article(
                                     "\nidentity_mismatch: these sources returned a different work and were "
                                     "rejected rather than returned under this DOI:\n" + _lines
                                 ))
+                            _fb_hint = _fallback_failure_hint(_fb_candidates)
+                            if _fb_hint:
+                                _hints.insert(0, _fb_hint)
                             _sources_str = ", ".join(sources_tried) or "none found"
                             result = FetchedArticle(
                                 doi=doi,
@@ -2293,10 +2685,17 @@ async def verified_cached(doi: str) -> "text_cache.CachedArticle | None":
 async def fetch_article(
     identifier: ArticleId, mode="sections", section=None, range_start=None,
     range_end=None, use_proxy=False, pages=None, source="auto", _original_ssrn_doi=None,
+    fallback_file=None,
 ) -> FetchedArticle:
     """Normal retrieval, with a durable desktop fallback for unavailable text."""
     resolved_via = ""
     duplicates: list = []
+    if identifier.isbn and not (identifier.doi or identifier.zotero_key or identifier.url):
+        _isbn = fallback_service.normalize_isbn(identifier.isbn)
+        if not _isbn:
+            text = f"invalid_isbn: {identifier.isbn!r} is not a valid ISBN-10 or ISBN-13 (checksum failed)."
+            return FetchedArticle(doi="", text=text, error=text)
+        identifier = ArticleId(doi=f"isbn:{_isbn}")
     if identifier.ref and not (identifier.doi or identifier.zotero_key or identifier.url):
         from . import refs
         resolved = await refs.resolve(identifier.ref)
@@ -2314,7 +2713,8 @@ async def fetch_article(
     attempts_token = pdf_fetcher.attempt_log.set(attempts)
     try:
         result = await _fetch_article(identifier, mode, section, range_start, range_end,
-                                      use_proxy, pages, source, _original_ssrn_doi)
+                                      use_proxy, pages, source, _original_ssrn_doi,
+                                      fallback_file=fallback_file)
     finally:
         pdf_fetcher.attempt_log.reset(attempts_token)
         _ctx.reset(token)
@@ -2330,7 +2730,8 @@ async def fetch_article(
         if duplicates:
             from . import refs
             result.metadata["duplicates"] = duplicates
-    if result.error and not result.source and (identifier.doi or identifier.url):
+    if (result.error and not result.source and (identifier.doi or identifier.url)
+            and not result.doi.startswith("isbn:") and not fallback_file):
         from .. import browser_acquisition
         if browser_acquisition.enabled():
             try:

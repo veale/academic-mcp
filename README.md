@@ -1,6 +1,6 @@
 # Academic Research MCP Server
 
-An MCP server that searches academic papers, fetches full text, and returns content ready for LLM context windows. Designed for zero-RAM PDF handling, HTML article extraction, native async I/O, and Zotero-first retrieval.
+An MCP server that searches academic papers and books, fetches full text (by DOI, ISBN, Zotero key or URL), and returns content ready for LLM context windows. Designed for zero-RAM PDF handling, HTML article extraction, native async I/O, and Zotero-first retrieval.
 
 ## Architecture
 
@@ -19,8 +19,13 @@ An MCP server that searches academic papers, fetches full text, and returns cont
 │  ├── scite_enrich        (citation tallies + retraction signal)  │
 │  ├── scite_check_retractions (library retraction scan)           │
 │  ├── fetch_fulltext      (multi-strategy HTML + PDF extraction)  │
+│  │     doi | isbn | zotero_key | url | ref (any of these)        │
 │  │     mode: full | sections | preview | section | range         │
 │  │     source: auto | html                                       │
+│  ├── search_books        (Google Books, opt-in; books → ISBN →   │
+│  │                        fetch_fulltext(isbn=...))              │
+│  ├── fallback_lookup     (files the fallback service lists for a │
+│  │                        DOI/ISBN; shown when it is configured) │
 │  ├── fetch_document      (any PDF/Word/PPT/Excel URL → Markdown)  │
 │  ├── search_policy       (Overton: policy docs + policy uptake)  │
 │  ├── search_in_article   (BM25 search + dispersion heatmap)      │
@@ -99,7 +104,14 @@ An MCP server that searches academic papers, fetches full text, and returns cont
 │  │    Scrapling session + injected cookies from Firefox     │    │
 │  │    Requires SSRN_COOKIES + SCRAPLING_MCP_URL             │    │
 │  ├──────────────────────────────────────────────────────────┤    │
-│  │ 8. LLM FALLBACK  (actionable failure message)            │    │
+│  │ 8. FALLBACK SERVICE  (optional; DOI or ISBN)             │    │
+│  │    Fallback Mapping DB lookup runs alongside the tiers   │    │
+│  │    above; a file is downloaded only when they fail, or   │    │
+│  │    first when they are very likely to (a whole book, or  │    │
+│  │    a closed work with no institutional proxy).  MD5 and  │    │
+│  │    identity verified.  See "Fallback service" below.     │    │
+│  ├──────────────────────────────────────────────────────────┤    │
+│  │ 9. LLM FALLBACK  (actionable failure message)            │    │
 │  │    Hands the item to the user's Zotero Connector         │    │
 │  │    (via the library proxy) or asks for an attachment     │    │
 │  └──────────────────────────────────────────────────────────┘    │
@@ -192,6 +204,136 @@ so `get_paper`, then `get_citations`, then `search_policy` on the same DOI
 costs one call. The key is personal (in the Overton app, use Export →
 "Generate API call") and is redacted from all output and logs. When no key is
 set, `search_policy` is hidden from the tool list.
+
+## Books
+
+### Finding books: `search_books` (Google Books, opt-in)
+
+`search_papers` is built for articles and covers books only patchily.
+`search_books` is a separate search over Google Books for monographs, edited
+volumes, textbooks and older or public-domain works. It is kept apart on
+purpose: Google ranks every edition, reprint and sales listing by its own
+relevance, which does not mix with the de-duplicated article ranking, so
+when a question needs both, the model runs both.
+
+* Query with a topic plus fielded filters: `title`, `author`, `subject`,
+  `publisher`, `isbn`, `start_year`/`end_year`, `language`, `free_only`,
+  `order` (`relevance` | `newest`).
+* Editions sharing an ISBN are merged into one hit.
+* Each hit shows its ISBN, whether it is already in the Zotero library, and
+  how to read it: `fetch_fulltext(zotero_key=...)` for a library copy,
+  `fetch_fulltext(isbn=...)` otherwise, or for a public-domain volume without
+  an ISBN, `fetch_fulltext(url=<Google's PDF link>)`.
+* Enabled when `GOOGLE_BOOKS_API_KEY` is set. `GOOGLE_BOOKS_ENABLED=true`
+  enables it without a key, at Google's much lower anonymous quota.
+
+### ISBNs in other results
+
+`search_papers` shows ISBNs for books, book chapters and proceedings papers
+(from Primo, the Zotero ISBN field, and Crossref for OpenAlex and Semantic
+Scholar hits, which carry none). `get_paper` and `get_book_chapters` show
+them too, each with a `fetch_fulltext(isbn=...)` hint for the whole book or
+volume.
+
+### Reading a book by ISBN
+
+`fetch_fulltext(isbn=...)` — or `ref="ISBN 978-..."`; ISBN-10 or ISBN-13,
+hyphens allowed — reads a whole book, trying in order:
+
+1. the Zotero copy, matched on the item's ISBN field;
+2. if Crossref knows the book's DOI, the whole DOI pipeline, so open-access
+   copies listed by OpenAlex and Unpaywall (OAPEN, DOAB, repositories,
+   publishers) come first;
+3. if Google Books lists the volume as public domain, Google's own PDF;
+4. the [fallback service](#fallback-service), if configured.
+
+The text is checked against the book's record (Crossref, else Google Books),
+cached under `isbn:<ISBN-13>`, and navigated like any article
+(`mode='sections'`, `search_in_article(doi='isbn:...')`).
+
+## Fallback service
+
+An optional last resort for works with a DOI or an ISBN, used only when the
+sources above fail. It is configured entirely through the environment and
+the server makes no assumption about who runs it; it may be a service you
+run yourself.
+
+### Parts
+
+* **Fallback Mapping DB** (`FALLBACK_DB_PATH`) — a read-only SQLite file
+  mapping DOIs and ISBNs to file MD5 hashes, with each file's format, size,
+  title, author, language and year. Tables: `files`, `identifiers`
+  (`kind` = `doi` | `isbn`; ISBNs stored as ISBN-13, DOIs lower-cased) and
+  `metadata`; MD5s are stored as 16 raw bytes. It is opened read-only and
+  reopened automatically when the file is replaced.
+* **Fallback URL 1, 2, 3** (`FALLBACK_URL_1` … `FALLBACK_URL_3`) — base URLs
+  of a JSON download API at `FALLBACK_API_PATH`. A request
+  `?md5=<32 hex>&key=<FALLBACK_API_KEY>` is answered with
+  `{"download_url": "..."}` or `{"download_url": null, "error": "..."}`.
+  URL 2 and URL 3 are used only when an earlier one cannot be reached or
+  answers with a server error.
+
+### When it is used
+
+* While the other sources are tried, the Mapping DB is looked up and the
+  first working Fallback URL found, in the background; nothing is
+  downloaded yet. For a chapter or proceedings paper with no file of its
+  own, the volume's ISBNs (from Crossref) are looked up too.
+* A file is downloaded only when every other source has failed, or straight
+  away when they are very likely to fail: no open copy is known and either
+  the work is a whole book or no institutional proxy is configured. Set
+  `FALLBACK_EARLY=false` to always wait for the other sources. Open-access
+  copies always come first.
+
+### Choosing and checking a copy
+
+* Copies are ranked by title match with the requested record, then whether
+  the listing flags problems, then format in `FALLBACK_FORMATS` order (by
+  default EPUB, then PDF: the most machine-readable first). Other formats
+  are listed but never downloaded automatically.
+* At most `FALLBACK_MAX_DOWNLOADS` files are requested per call. A refusal
+  about the key or the download allowance stops further requests.
+* A downloaded file must hash to the MD5 it was requested under. Its text
+  then passes the same identity check as every other source and must
+  positively match the requested title.
+* A whole volume returned for a chapter is cached under `isbn:<ISBN-13>`,
+  checked against the volume's own title and DOI, and flagged
+  `whole_volume`. EPUB text is flagged `no_page_numbers`.
+* Files from this source are not auto-imported into Zotero unless
+  `FALLBACK_AUTO_IMPORT=true`.
+* The key is sent only to the Fallback URLs and is blanked from logs.
+
+### Tools
+
+* `fallback_lookup(identifier)` lists every file the Mapping DB holds for a
+  DOI or ISBN, without downloading anything (shown only when a Mapping DB
+  is configured).
+* `fetch_fulltext(doi=... | isbn=..., fallback_file=<md5>)` reads a chosen
+  copy instead of the automatic choice, e.g. another edition.
+* `source_health` checks the Mapping DB and which Fallback URLs answer,
+  without requesting a file.
+
+### Routing through a proxy
+
+`FALLBACK_PROXY_URL` (`http://`, `https://` or `socks5://`) routes every
+request to the Fallback URLs, and to the download links they return,
+through a proxy, such as the HTTP proxy of a VPN container like gluetun.
+With Docker, put the MCP container on the VPN container's network and use
+its container name:
+
+```bash
+# On the VPN container: enable its HTTP proxy with credentials
+# (gluetun: HTTPPROXY=on, HTTPPROXY_USER, HTTPPROXY_PASSWORD; port 8888).
+# Do not publish the port on the host.
+docker network connect <vpn-container-network> academic_mcp
+FALLBACK_PROXY_URL=http://<user>:<password>@gluetun:8888
+```
+
+The proxy only adds a listener on the VPN container's own network; anything
+sharing its network namespace (`network_mode: container:gluetun`) still
+leaves only through the tunnel. Changing the VPN container's environment
+means recreating it, and then recreating the containers that share its
+namespace so they join the new one.
 
 ## Key Design Decisions
 
@@ -332,6 +474,28 @@ These are only relevant when running `--transport sse`. Ignored in stdio mode.
 | `OVERTON_API_KEY` | *(empty)* | Personal [Overton](https://www.overton.io) API key. Enables `search_policy`, policy-uptake lines in `get_paper`/`get_citations`, and `include_policy` in `search_papers`. 1 call/second. |
 | `SERPER_API_KEY` | *(empty)* | [Serper.dev](https://serper.dev) key — Google results. 2,500 free queries, then ~$1/1K. |
 | `BRAVE_SEARCH_API_KEY` | *(empty)* | Brave Search API key — own index. $5/mo free credits (~1K queries). |
+
+### Google Books (optional)
+
+| Variable | Default | Description |
+|---|---|---|
+| `GOOGLE_BOOKS_API_KEY` | *(empty)* | Google Books API key (Google Cloud console → enable "Books API"). Enables `search_books` and ISBN metadata lookups. |
+| `GOOGLE_BOOKS_ENABLED` | `true` if a key is set | Set `true` to use the API without a key (low anonymous quota), `false` to switch it off. |
+
+### Fallback service (optional)
+
+| Variable | Default | Description |
+|---|---|---|
+| `FALLBACK_DB_PATH` | *(empty)* | Path (inside the container) to the Fallback Mapping DB (SQLite, read-only). |
+| `FALLBACK_URL_1` / `_2` / `_3` | *(empty)* | Fallback URL base URLs, tried in order when one is offline. |
+| `FALLBACK_API_PATH` | `/dyn/api/fast_download.json` | API path appended to each Fallback URL. |
+| `FALLBACK_API_KEY` | *(empty)* | Key sent to the Fallback URLs. |
+| `FALLBACK_PROXY_URL` | *(empty)* | Proxy for every Fallback URL request and download (`http://`, `https://` or `socks5://`). |
+| `FALLBACK_FORMATS` | `epub,pdf` | Formats downloaded automatically, preferred first. |
+| `FALLBACK_EARLY` | `true` | Try the fallback before the browser tiers when those are very likely to fail. |
+| `FALLBACK_MAX_DOWNLOADS` | `2` | Files requested per fetch at most. |
+| `FALLBACK_MAX_BYTES` | `419430400` | Largest file accepted. |
+| `FALLBACK_AUTO_IMPORT` | `false` | Allow Zotero auto-import of files from this source. |
 
 ### SSRN authenticated access
 

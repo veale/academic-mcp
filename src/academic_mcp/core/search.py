@@ -626,6 +626,7 @@ async def search_papers(
                     lexical_score=score,
                     url=(item.url or "").strip() or None,
                     work_type=item.itemType or None,
+                    isbns=_zotero_isbns((item.fields or {}).get("ISBN")),
                     reference_note=item.reference_note or None,
                     zotero_library_type=item.libraryType or None,
                     zotero_group_id=item.groupID,
@@ -662,6 +663,7 @@ async def search_papers(
                 s2_id=None,
                 url=(item.get("url") or "").strip() or None,
                 work_type=item.get("itemType") or None,
+                isbns=_zotero_isbns(item.get("ISBN")),
                 reference_note=(item.get("referenceNote") or "").strip() or None,
                 zotero_library_type=item.get("libraryType") or None,
                 zotero_group_id=item.get("groupID"),
@@ -803,6 +805,7 @@ async def search_papers(
                 semantic_snippets=semantic_snippets,
                 url=(item.url or "").strip() or None,
                 work_type=item.itemType or None,
+                isbns=_zotero_isbns((item.fields or {}).get("ISBN")),
                 reference_note=item.reference_note or None,
                 zotero_library_type=item.libraryType or None,
                 zotero_group_id=item.groupID,
@@ -950,6 +953,8 @@ async def search_papers(
                 in_zotero=in_zot,
                 has_oa_pdf=bool(r.get("has_oa_pdf")),
                 s2_id=None,
+                work_type=r.get("work_type"),
+                isbns=list(r.get("isbns") or []),
                 primo_oa_url=r.get("_primo_oa_url"),
                 primo_proxy_url=r.get("_primo_proxy_url"),
             ))
@@ -1140,6 +1145,9 @@ async def search_papers(
             existing.work_type = rec.work_type
         if not existing.container_title and rec.container_title:
             existing.container_title = rec.container_title
+        for isbn in rec.isbns:
+            if isbn not in existing.isbns:
+                existing.isbns.append(isbn)
         if rec.primo_proxy_url and not existing.primo_proxy_url:
             existing.primo_proxy_url = rec.primo_proxy_url
         if rec.primo_oa_url and not existing.primo_oa_url:
@@ -1269,6 +1277,13 @@ async def search_papers(
     if exclude_local:
         results = [r for r in results if not r.in_zotero]
 
+    # ── ISBNs for books, chapters and proceedings ───────────────────
+    # Primo and Zotero supply them; OpenAlex and Semantic Scholar do not, so
+    # the shown results' Crossref records fill the gap (cached, bounded).
+    _t_isbn = time.perf_counter()
+    await add_isbns(results[:limit])
+    _timings["isbns"] = time.perf_counter() - _t_isbn
+
     _timings["total"] = time.perf_counter() - _t_start
     if diagnostics is not None:
         diagnostics["timings"] = dict(_timings)
@@ -1289,6 +1304,50 @@ async def search_papers(
         logger.debug("Prewarm scheduling failed: %s", e)
 
     return results
+
+
+_ISBN_TYPES = frozenset({
+    "book", "monograph", "edited-book", "reference-book", "book-set", "book-series",
+    "book-chapter", "book-section", "book-part", "reference-entry", "proceedings-article",
+    "proceedings", "booksection", "conferencepaper", "encyclopediaarticle",
+    "dictionaryentry", "conference",
+})
+
+
+def _zotero_isbns(raw: str | None) -> list[str]:
+    from ..fallback_service import isbns_in
+    return isbns_in(raw) if raw else []
+
+
+def wants_isbn(hit: SearchHit) -> bool:
+    return (hit.work_type or "").lower().replace("_", "-") in _ISBN_TYPES
+
+
+async def add_isbns(hits: list[SearchHit], cap: int = 8, timeout: float = 6.0) -> None:
+    """Fill ``isbns`` for book-like hits with a DOI from their Crossref records."""
+    from .. import apis
+    from ..fallback_service import normalize_isbn
+
+    todo = [h for h in hits if h.doi and not h.isbns and wants_isbn(h)][:cap]
+    if not todo:
+        return
+
+    async def one(hit: SearchHit) -> None:
+        try:
+            work = await apis.crossref_work(hit.doi)
+        except Exception:
+            return
+        for raw in (work or {}).get("ISBN") or []:
+            isbn = normalize_isbn(raw)
+            if isbn and isbn not in hit.isbns:
+                hit.isbns.append(isbn)
+        if not hit.container_title and (work or {}).get("type") in ("book-chapter", "proceedings-article"):
+            hit.container_title = ((work or {}).get("container-title") or [None])[0]
+
+    try:
+        await asyncio.wait_for(asyncio.gather(*(one(h) for h in todo)), timeout)
+    except asyncio.TimeoutError:
+        logger.debug("ISBN enrichment timed out for %d hits", len(todo))
 
 
 def search_in_corpus(

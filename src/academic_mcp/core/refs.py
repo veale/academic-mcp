@@ -36,7 +36,7 @@ class ResolvedRef:
 
 
 def classify(ref: str) -> tuple[str, str]:
-    """``(kind, value)`` where kind is doi, zotero, url or title."""
+    """``(kind, value)`` where kind is doi, isbn, zotero, url or title."""
     text = (ref or "").strip().strip("<>").strip()
     lowered = text.lower()
     for prefix in ("https://doi.org/", "http://doi.org/", "https://dx.doi.org/",
@@ -57,6 +57,12 @@ def classify(ref: str) -> tuple[str, str]:
         return "zotero", text
     if re.match(r"^https?://", text, re.I) or re.match(r"^www\.", text, re.I):
         return "url", text if text.lower().startswith("http") else "https://" + text
+    isbn_text = re.sub(r"^isbn(?:-1[03])?\s*:?\s*", "", text, flags=re.I)
+    if re.fullmatch(r"[\d\-\s]{9,17}[\dXx]", isbn_text) or isbn_text != text:
+        from ..fallback_service import normalize_isbn
+        isbn = normalize_isbn(isbn_text)
+        if isbn:
+            return "isbn", isbn
     if " " not in text and _CITEKEY_RE.match(text):
         return "zotero", text
     return "title", text
@@ -201,6 +207,8 @@ async def resolve(ref: str) -> ResolvedRef:
     kind, value = classify(ref)
     if kind == "doi":
         return ResolvedRef(doi=value, via="doi")
+    if kind == "isbn":
+        return ResolvedRef(doi=f"isbn:{value}", via="isbn")
     if kind == "url":
         return ResolvedRef(url=value, via="url")
     if kind == "zotero":
@@ -238,10 +246,14 @@ async def cache_target(entry: str) -> tuple[str, dict, str]:
         return entry, {}, ""
     if re.match(r"^zotero:[A-Z0-9]{8}$", entry):
         return entry, {"zotero_key": entry.split(":", 1)[1]}, ""
+    if re.match(r"^isbn:\d{13}$", entry):
+        return entry, {"isbn": entry[5:]}, ""
     kind, value = classify(entry)
     if kind == "doi":
         doi = zotero._normalize_doi(value)
         return doi, {"doi": doi}, ""
+    if kind == "isbn":
+        return f"isbn:{value}", {"isbn": value}, ""
     item = None
     if kind in ("zotero", "url"):
         try:

@@ -164,6 +164,34 @@ async def _browser_pdf() -> str:
     return f"{path.stat().st_size // 1024} KB"
 
 
+async def _google_books() -> str:
+    from . import google_books
+    if not google_books.available():
+        raise Skip("Google Books not enabled (GOOGLE_BOOKS_API_KEY)")
+    rec = await google_books.by_isbn("9781787355774")  # UCL Press, 2021
+    assert rec and "Smartphones" in rec["title"], "no record for a known ISBN"
+    return rec["title"][:60]
+
+
+async def _fallback_service() -> str:
+    from . import fallback_service
+    if not fallback_service.db_configured() and not fallback_service.api_configured():
+        raise Skip("fallback service not configured")
+    parts = []
+    if fallback_service.db_configured():
+        assert fallback_service.db_available(), "Fallback Mapping DB file not found"
+        info = await asyncio.to_thread(fallback_service.db_info)
+        parts.append(f"mapping DB ok ({len(info)} metadata keys)")
+    if fallback_service.api_configured():
+        # Asks for no file, so nothing is spent.
+        probes = await fallback_service.probe_urls(force=True)
+        up = [p["url"] for p in probes if p["ok"]]
+        assert up, "no Fallback URL answers: " + "; ".join(f"{p['url']}: {p['detail']}" for p in probes)
+        parts.append(f"{len(up)}/{len(probes)} Fallback URLs up"
+                     + (" via proxy" if config.fallback_proxy_url else ""))
+    return ", ".join(parts)
+
+
 Probe = Callable[[], Awaitable[str]]
 
 # Cheap probes: a handful of API calls, a few seconds in all.
@@ -179,6 +207,8 @@ QUICK: dict[str, Probe] = {
     "overton": _overton,
     "zotero_web_api": _zotero_web_api,
     "scrapling": _scrapling,
+    "fallback_service": _fallback_service,
+    "google_books": _google_books,
 }
 # Slow probes that move whole files: run daily, or on request.
 FULL: dict[str, Probe] = {
