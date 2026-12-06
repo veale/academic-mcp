@@ -149,6 +149,15 @@ class Config:
         in ("true", "1", "yes")
     )
 
+    # ── ProQuest (theses, Policy File, full text; via the institutional proxy) ──
+    # Used only when GOST_PROXY_URL is set and the proxy's exit IP is
+    # registered with ProQuest: thesis search in search_papers, Policy File in
+    # search_policy, docview URLs and a full-text tier for DOIs.
+    proquest_enabled: bool = field(
+        default_factory=lambda: os.getenv("PROQUEST_ENABLED", "true").lower()
+        in ("true", "1", "yes")
+    )
+
     # ── Overton (policy documents and their citations of research) ───
     # Personal key from app.overton.io ("Generate API call"); 1 call/second.
     overton_api_key: str = field(

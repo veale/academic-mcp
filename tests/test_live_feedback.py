@@ -1,4 +1,4 @@
-"""Regressions from the Asahi feedback inbox reviewed on 2026-12-05."""
+"""Regressions from the live feedback inbox reviewed on 2026-12-05."""
 from unittest.mock import AsyncMock
 
 import httpx

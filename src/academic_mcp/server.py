@@ -179,6 +179,12 @@ TOOLS = [
             "CORE's harvest of law-school repositories (Digital Commons, usually with an "
             "open PDF), and Primo constrained to law journals. Hits without a DOI show an "
             "OpenAlex id or URL to follow up with.\n\n"
+            "THESES: ProQuest Dissertations & Theses Global is searched too (through the "
+            "institutional proxy). Theses are tagged [THESIS] and limited to a few of the "
+            "external results (1 in 5, 3 in 10) so they do not crowd out published work, "
+            "unless the query mentions theses or dissertations or source='proquest'. "
+            "Read one with fetch_fulltext(url=...) on its ProQuest URL; save_to_zotero=true "
+            "saves it as a Zotero thesis (university, degree, pages, advisor) with the PDF.\n\n"
             "POLICY & GREY LITERATURE: these sources hold scholarly work only. For "
             "government, parliamentary, IGO (OECD, WHO, World Bank, UN) and think-tank "
             "publications use search_policy, or set include_policy=true here to add a "
@@ -224,14 +230,16 @@ TOOLS = [
                 },
                 "source": {
                     "type": "string",
-                    "enum": ["all", "semantic_scholar", "openalex", "zotero", "semantic_zotero", "primo"],
+                    "enum": ["all", "semantic_scholar", "openalex", "zotero", "semantic_zotero", "primo", "proquest"],
                     "description": (
                         "Which sources to search. 'all' (default) searches Zotero "
                         "(lexical + semantic) + Semantic Scholar + OpenAlex + Primo "
-                        "(if configured) and deduplicates. 'zotero' searches your "
+                        "(if configured) + ProQuest theses (if the institutional proxy "
+                        "is set) and deduplicates. 'zotero' searches your "
                         "library lexically; 'semantic_zotero' searches it via "
                         "embeddings + cross-encoder rerank. 'primo' searches your "
-                        "institution's Ex Libris catalogue."
+                        "institution's Ex Libris catalogue. 'proquest' searches only "
+                        "ProQuest Dissertations & Theses, with no cap on theses."
                     ),
                     "default": "all",
                 },
@@ -761,9 +769,11 @@ TOOLS = [
                 "save_to_zotero": {
                     "type": "boolean",
                     "description": (
-                        "HeinOnline article URLs only: after reading, save the article to "
-                        "Zotero as a journal article (journal, volume, issue, pages, Bluebook "
-                        "cite in Extra) with the PDF that was read attached. Skipped when the "
+                        "HeinOnline and ProQuest URLs only: after reading, save the work to "
+                        "Zotero with the PDF that was read attached. A HeinOnline article is "
+                        "saved as a journal article (journal, volume, issue, pages, Bluebook "
+                        "cite in Extra); a ProQuest thesis as a thesis (university, degree, "
+                        "place, date, pages, advisor, thesis number). Skipped when the "
                         "library already has it or the text failed the identity check."
                     ),
                     "default": False,
@@ -874,6 +884,12 @@ TOOLS = [
             "id from earlier results, e.g. 'adalovelace'), region ('EU27', 'OECD "
             "members', 'G20', 'Europe'...), language (ISO 639-3, e.g. 'eng', 'fra'), "
             "start_year/end_year.\n\n"
+            "A topic query also searches ProQuest's POLICY FILE INDEX (think tanks, "
+            "research institutes, IGOs and US government; through the institutional "
+            "proxy) and lists reports Overton did not return, after Overton's list. "
+            "Skipped when Overton-only filters (country, source, source_type, region, "
+            "language) are set. Without an Overton key, only this Policy File search "
+            "is available.\n\n"
             "FULL TEXT is not returned: read a document with fetch_document(url=..., "
             "policy_document_id=...) using the URL shown. Passing policy_document_id "
             "lets fetch_document title it correctly and, with save_to_zotero=true, "
@@ -1607,7 +1623,7 @@ TOOLS = [
         description=(
             "Check that each retrieval pathway still works by asking it a question with a "
             "known answer: Crossref, OpenAlex, Semantic Scholar, Unpaywall, scite, Primo, "
-            "CORE, HeinOnline (through the library proxy), Overton, Google Books, the Zotero Web API, the "
+            "CORE, HeinOnline and ProQuest (through the library proxy), Overton, Google Books, the Zotero Web API, the "
             "fallback service (Mapping DB and Fallback URLs, nothing downloaded) and "
             "the Scrapling browser. full=true also downloads a CORE full text and a "
             "subscription PDF through the proxied browser (about 30 s more). Use it when "
@@ -1692,7 +1708,8 @@ async def list_tools() -> list[Tool]:
     # tool that can only fail.
     from . import fallback_service
     hidden = set()
-    if not overton.available():
+    from . import proquest
+    if not overton.available() and not proquest.available():
         hidden.add("search_policy")
     if not fallback_service.db_available():
         hidden.add("fallback_lookup")
@@ -2092,7 +2109,7 @@ async def _handle_semantic_index_status(args: dict) -> list[TextContent]:
         return [TextContent(type="text", text=str(e))]
 
     # Mirror freshness watermark — written by zotero-sync.sh after each
-    # successful rsync.  Present only in the networked Asahi deployment.
+    # successful rsync.  Present only in the networked deployment.
     try:
         import time as _time
         from pathlib import Path as _Path
@@ -2256,6 +2273,8 @@ def _render_search_hit(i: int, r, current_year: int) -> str:
         badges.append("CHAPTER")
     elif _wt in ("book", "edited-book", "monograph", "reference-book"):
         badges.append("BOOK")
+    elif _wt in ("dissertation", "thesis"):
+        badges.append("THESIS")
     badge_str = f"  [{', '.join(badges)}]" if badges else ""
     text = f"[{i}] {r.title}{badge_str}\n"
 
@@ -2271,6 +2290,7 @@ def _render_search_hit(i: int, r, current_year: int) -> str:
             "  [law review — HeinOnline, via the institutional proxy]" if "heinonline" in r.found_in
             else "  [law review — via Primo/HeinOnline]" if "primo_law" in r.found_in
             else "  [law-school repository — via CORE]" if "core_law" in r.found_in
+            else "  [via the institutional proxy]" if "proquest_theses" in r.found_in
             else ""
         )
         text += f"    Venue: {r.venue}{law_note}\n"
@@ -2353,6 +2373,11 @@ def _render_search_hit(i: int, r, current_year: int) -> str:
             f"No DOI, but an ISBN. Call fetch_fulltext(isbn=\"{r.isbns[0]}\", mode=\"sections\") "
             "to read the whole book."
         )
+    elif r.url and "proquest_theses" in r.found_in:
+        text += (
+            f"Thesis, full text on ProQuest. Call fetch_fulltext(url=\"{r.url}\", mode=\"sections\") "
+            "to read it; add save_to_zotero=true to keep it as a Zotero thesis with the PDF."
+        )
     elif r.url:
         text += (
             f"No DOI, but URL available. "
@@ -2415,16 +2440,24 @@ async def _handle_search(args: dict) -> list[TextContent]:
 
     diag: dict = {}
     policy_task = None
+    pf_task = None
     if args.get("include_policy") and overton.available():
         policy_task = asyncio.ensure_future(overton.search_documents(
             query,
             start_year=args.get("start_year"),
             end_year=args.get("end_year"),
         ))
+    if args.get("include_policy"):
+        pf_task = _policyfile_task(query, args.get("start_year"), args.get("end_year"), n=5)
     results = await _collect_search_results(args, diagnostics=diag)
     policy_text = ""
     if args.get("include_policy"):
-        policy_text = await _policy_section(policy_task, query, min(limit, 5))
+        if policy_task is not None or pf_task is None:
+            policy_text = await _policy_section(policy_task, query, min(limit, 5))
+        seen: set[str] = set()
+        if policy_task is not None and policy_task.done() and not policy_task.exception():
+            seen = {_title_key(d.title) for d in policy_task.result().documents[:min(limit, 5)]}
+        policy_text += await _policyfile_section(pf_task, 3, seen)
 
     # ── Format output as RAG-friendly text ────────────────────────
     if not results:
@@ -3498,7 +3531,7 @@ async def _handle_fallback_lookup(args: dict) -> list[TextContent]:
 
 
 async def _heinonline_save_note(article, save: bool) -> str:
-    """Save a HeinOnline read to Zotero on request, or say how to."""
+    """Save a HeinOnline or ProQuest read to Zotero on request, or say how to."""
     from . import text_cache
     from .core import zotero_save
 
@@ -3506,15 +3539,18 @@ async def _heinonline_save_note(article, save: bool) -> str:
         return ""
     meta = getattr(article, "metadata", None) or {}
     cached = None
-    if not isinstance(meta.get("heinonline"), dict):
+    if not isinstance(meta.get("heinonline"), dict) and not isinstance(meta.get("proquest"), dict):
         try:
             cached = text_cache.get_cached(article.doi)
         except Exception:
             cached = None
         meta = (cached.metadata or {}) if cached is not None else {}
+    if isinstance(meta.get("proquest"), dict) and (meta["proquest"].get("record") or {}).get("title"):
+        return await _proquest_save_note(article, save, meta["proquest"], cached)
     record = meta.get("heinonline")
     if not isinstance(record, dict) or not record.get("title"):
-        return "Zotero: save_to_zotero applies only to HeinOnline article URLs." if save else ""
+        return ("Zotero: save_to_zotero applies only to HeinOnline and ProQuest URLs."
+                if save else "")
     source = (getattr(article, "source", "") or "").lower()
     if source.startswith(("zotero", "sqlite")):
         return ""
@@ -3531,6 +3567,34 @@ async def _heinonline_save_note(article, save: bool) -> str:
     except Exception as exc:
         logger.warning("Saving HeinOnline article to Zotero failed: %s", exc)
         return f"Zotero: not saved — {exc}"
+
+async def _proquest_save_note(article, save: bool, stored: dict, cached) -> str:
+    from . import text_cache
+    from .core import zotero_save
+
+    source = (getattr(article, "source", "") or "").lower()
+    if source.startswith(("zotero", "sqlite")):
+        return ""
+    record = stored.get("record") or {}
+    is_thesis = any(w in (record.get("doc_type") or "").lower() for w in ("dissertation", "thesis"))
+    if not save:
+        if str(getattr(getattr(article, "mode", ""), "value", getattr(article, "mode", ""))) not in ("sections", "full"):
+            return ""
+        details = stored.get("details") or {}
+        what = "Thesis" if is_thesis else "ProQuest document"
+        about = ", ".join(x for x in (details.get("Degree"), details.get("University/institution"),
+                                      details.get("Degree date") or record.get("year")) if x)
+        return (f"{what}{f' ({about})' if about else ''}. To keep it, call fetch_fulltext again with "
+                "the same url and save_to_zotero=true: it is saved as a Zotero "
+                f"{'thesis' if is_thesis else 'item'} with ProQuest's record and this PDF attached.")
+    if cached is None:
+        cached = text_cache.get_cached(article.doi)
+    try:
+        return await zotero_save.save_proquest_document(cached)
+    except Exception as exc:
+        logger.warning("Saving ProQuest document to Zotero failed: %s", exc)
+        return f"Zotero: not saved — {exc}"
+
 
 async def _handle_fetch_document(args: dict) -> list[TextContent] | CallToolResult:
     from .core import documents
@@ -3789,10 +3853,67 @@ def _format_policy_article(i: int, a: "overton.PolicyArticle", zot_index) -> lis
     return lines
 
 
+def _policyfile_task(query: str | None, start_year=None, end_year=None, n: int = 8):
+    """ProQuest Policy File search as a task, or None when it cannot run."""
+    from . import proquest
+    if not query or not proquest.available():
+        return None
+    return asyncio.ensure_future(proquest.search_policy(query, limit=n, start_year=start_year, end_year=end_year))
+
+
+def _title_key(title: str) -> str:
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", (title or "").lower()).split())
+
+
+async def _policyfile_section(task, n: int, seen_titles: set[str] | None = None, query: str = "") -> str:
+    """Matching reports from ProQuest's Policy File Index, minus those already shown."""
+    if task is None:
+        return ""
+    head = "\n" + "─" * 60 + "\nPOLICY FILE INDEX (ProQuest — think tanks, research institutes, IGOs, US government)"
+    try:
+        total, records = await task
+    except Exception as e:
+        logger.warning("Policy File search failed: %s", e)
+        return head + "\n    (unavailable)\n"
+    seen = seen_titles or set()
+    fresh = [r for r in records if _title_key(r.title) not in seen][:n]
+    if not fresh:
+        return head + (" — nothing beyond the documents above\n" if records else " — none matched\n")
+    lines = [head + f" — {len(fresh)} shown of {total:,} matches", "─" * 60, ""]
+    for i, r in enumerate(fresh):
+        lines.append(f"[P{i}] {r.title}")
+        origin = " · ".join(x for x in (r.publisher, r.date or r.year, r.doc_type) if x)
+        if origin:
+            lines.append(f"    {origin}")
+        if r.authors:
+            names = r.display_authors()
+            lines.append(f"    Authors: {', '.join(names[:5])}" + (" …" if len(names) > 5 else ""))
+        if r.abstract:
+            lines.append(f"    {_clip(r.abstract, 320)}")
+        if r.external_url:
+            lines.append(f"    → fetch_document(url=\"{r.external_url}\")  (on the publisher's site)")
+        elif r.has_fulltext:
+            lines.append(f"    → fetch_fulltext(url=\"{r.page_url}\")  (full text on ProQuest)")
+        else:
+            lines.append(f"    ProQuest record: {r.page_url}")
+        lines.append("")
+    return "\n".join(lines) + "\n"
+
+
 async def _handle_search_policy(args: dict) -> list[TextContent] | CallToolResult:
-    if not overton.available():
-        return _error_result("search_policy needs an Overton API key (OVERTON_API_KEY).")
+    from . import proquest
     query = (args.get("query") or "").strip() or None
+    if not overton.available():
+        # Policy File alone answers a topic query; the rest needs Overton.
+        if not proquest.available():
+            return _error_result("search_policy needs an Overton API key (OVERTON_API_KEY) "
+                                 "or ProQuest through the institutional proxy.")
+        if not query or args.get("cites_doi") or args.get("policy_document_id") or args.get("kind") == "articles":
+            return _error_result("Only a topic query is available without Overton (OVERTON_API_KEY): "
+                                 "it searches ProQuest's Policy File Index.")
+        limit = max(1, min(int(args.get("limit") or 10), 25))
+        task = _policyfile_task(query, args.get("start_year"), args.get("end_year"), n=limit)
+        return [TextContent(type="text", text=(await _policyfile_section(task, limit)).lstrip("\n"))]
     cites_doi = (args.get("cites_doi") or "").strip() or None
     doc_id = (args.get("policy_document_id") or "").strip() or None
     kind = args.get("kind") or "documents"
@@ -3828,6 +3949,12 @@ async def _handle_search_policy(args: dict) -> list[TextContent] | CallToolResul
             return _error_result("Give query, cites_doi or policy_document_id.")
         if sort == "citations":
             sort = None
+        pf_task = None
+        if query and not cites_doi and page == 1 and not (
+                args.get("country") or args.get("source") or args.get("source_type")
+                or args.get("region") or args.get("language")):
+            # Overton's own filters have no Policy File equivalent; skip it then.
+            pf_task = _policyfile_task(query, args.get("start_year"), args.get("end_year"))
         found = await overton.search_documents(
             query,
             cites_doi=cites_doi,
@@ -3851,6 +3978,7 @@ async def _handle_search_policy(args: dict) -> list[TextContent] | CallToolResul
                 " Overton only records citations it can match to this DOI in a document's "
                 "references, so an absence is not proof the work was never used in policy."
             )
+        msg += await _policyfile_section(pf_task, min(limit, 8))
         return [TextContent(type="text", text=msg)]
 
     lines = [
@@ -3874,7 +4002,9 @@ async def _handle_search_policy(args: dict) -> list[TextContent] | CallToolResul
         "A document's details and the scholarly works it cites: "
         "search_policy(policy_document_id=...)."
     )
-    return [TextContent(type="text", text="\n".join(lines))]
+    seen = {_title_key(d.title) for d in found.documents}
+    pf_text = await _policyfile_section(pf_task, min(limit, 8), seen)
+    return [TextContent(type="text", text="\n".join(lines) + pf_text)]
 
 
 async def _handle_search_and_read(args: dict) -> list[TextContent]:

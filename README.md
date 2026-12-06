@@ -62,6 +62,7 @@ An MCP server that searches academic papers and books, fetches full text (by DOI
 │  ├──────────────────────────────────────────────────────────┤    │
 │  │ 0.5 URL TIER  (doi-less items — theses, reports, etc.)   │    │
 │  │    a) HeinOnline article URL → proxied HTTP → PDF        │    │
+│  │    a') ProQuest docview URL → record → PDF or HTML text  │    │
 │  │    b) .pdf extension → direct HTTP fetch                 │    │
 │  │    c) HEAD probe for application/pdf content-type        │    │
 │  │    d) Stealth browser → landing page extraction          │    │
@@ -84,6 +85,10 @@ An MCP server that searches academic papers and books, fetches full text (by DOI
 │  ├──────────────────────────────────────────────────────────┤    │
 │  │ 4. WEB SEARCH  (Serper / Brave)                          │    │
 │  │    "Title" filetype:pdf + author — trusted domains only  │    │
+│  ├──────────────────────────────────────────────────────────┤    │
+│  │ 4b. PROQUEST  (aggregated journals, by DOI)              │    │
+│  │    DOI("…") lookup → publisher PDF, plain HTTP through   │    │
+│  │    the proxy; HTML-only full text waits until after 5    │    │
 │  ├──────────────────────────────────────────────────────────┤    │
 │  │ 5. DOI LANDING PAGE  (stealth browser)                   │    │
 │  │    a) citation_pdf_url → direct → proxied → browser      │    │
@@ -471,6 +476,7 @@ These are only relevant when running `--transport sse`. Ignored in stdio mode.
 |---|---|---|
 | `CORE_API_KEY` | *(empty)* | CORE.ac.uk API key — free, register at [core.ac.uk/services/api](https://core.ac.uk/services/api). Rate: 5 req/10s (free tier). 300M+ records, 40M+ full-text PDFs. |
 | `HEINONLINE_ENABLED` | `true` | Use HeinOnline (via `GOST_PROXY_URL`) for law searches and law-review PDFs. |
+| `PROQUEST_ENABLED` | `true` | Use ProQuest (via `GOST_PROXY_URL`, signed in by the proxy's IP) for thesis search, Policy File in `search_policy`, ProQuest URLs and a full-text tier for DOIs. |
 | `OVERTON_API_KEY` | *(empty)* | Personal [Overton](https://www.overton.io) API key. Enables `search_policy`, policy-uptake lines in `get_paper`/`get_citations`, and `include_policy` in `search_papers`. 1 call/second. |
 | `SERPER_API_KEY` | *(empty)* | [Serper.dev](https://serper.dev) key — Google results. 2,500 free queries, then ~$1/1K. |
 | `BRAVE_SEARCH_API_KEY` | *(empty)* | Brave Search API key — own index. $5/mo free credits (~1K queries). |
@@ -1125,6 +1131,61 @@ a browser navigation that turns into a download hangs.
 - **Limits:** one search page per law search and one PDF per article read,
   which is what a reader would do by hand. HeinOnline's licence forbids
   systematic downloading, so nothing crawls or batches.
+
+### ProQuest (theses, Policy File, full text)
+
+ProQuest's Federated Search Gateway signs the institution in by IP address, so
+requests sent through `GOST_PROXY_URL` need no credentials, as long as the
+proxy's exit address is registered with ProQuest (`proquest.py`). Queries go
+to its MQL interface, which returns MARCXML: `NOFT(...)` searches everything
+but the full text, `DOI("...")` finds a record by DOI (the quotes are
+required) and `AN(<id>)` by ProQuest document id. A search takes about a
+second.
+
+- **Theses in `search_papers`:** ProQuest Dissertations & Theses Global is
+  searched alongside the other sources. Keywords must all match; a long
+  keyword list that matches nothing is retried with any of them. Theses are
+  tagged `[THESIS]` and ranked by the reranker like everything else, but at
+  most a few of the external results are theses (1 in 5, 3 in 10, 5 in 20):
+  the best-ranked stay where they are and the rest move to the end, so long
+  dissertation abstracts cannot crowd out published work. Theses already in
+  the library are never moved. The cap is lifted when the query mentions
+  theses, dissertations or a PhD, or with `source="proquest"` (theses only).
+  A thesis that OpenAlex also lists is merged into OpenAlex's record.
+- **Reading:** `fetch_fulltext(url="https://www.proquest.com/docview/<id>")`
+  (any docview URL form; all share one cache entry) reads the record, and for
+  a thesis its abstract page (university, degree, department, advisor, page
+  count, thesis number), then downloads the PDF. The docview page carries a
+  signed `media.proquest.com` URL, bound to the proxy's IP and the
+  User-Agent, which serves the file. A session-less docview URL first answers
+  with an "intermediate redirect" page; the client follows it. Documents with
+  only HTML full text are read from the page; their JATS markup (`<sec>`,
+  `<xref>`...) is converted to plain HTML first, or the extractor would cut
+  each paragraph at its first citation.
+- **By DOI:** `fetch_fulltext(doi=...)` looks the DOI up on ProQuest after the
+  open-access tiers. A record with a PDF (usually the publisher's) is
+  downloaded before the slow browser tiers; one with only HTML text is tried
+  after them, since a publisher PDF is better. Only a record whose own DOI
+  matches is used, not one that merely cites it.
+- **Saving:** `fetch_fulltext(url=..., save_to_zotero=true)` saves a thesis as a
+  Zotero `thesis`: title, author, advisor (as contributor), abstract,
+  university, place, date, number of pages, language, thesis type from the
+  degree ("PhD thesis", "M.A. thesis"...), the ProQuest URL, the database as
+  archive and the thesis number as its location, and department, committee,
+  ISBN and ProQuest document id in Extra. The PDF that was read is attached.
+  Same guards as HeinOnline: nothing is written if the text failed the
+  identity check or the library already has the work.
+- **Policy File in `search_policy`:** a topic query also searches the Policy
+  File Index (think tanks, research institutes, IGOs, US government) and lists
+  the reports Overton did not return, each with a link to the full text on the
+  publisher's site. It is skipped when Overton-only filters are set. Without an
+  Overton key, `search_policy` still answers topic queries from Policy File.
+  `include_policy=true` in `search_papers` adds up to three of these reports.
+- **Limits:** one search when a search asks for it, one document per read,
+  and requests to the website spaced a second apart. ProQuest's licence
+  forbids systematic downloading, so nothing crawls or batches.
+- **Health:** `source_health` probes `proquest` (a thesis search) and, with
+  `full=true`, `proquest_pdf` (one thesis PDF).
 
 ### Fetch: tiered law review retrieval
 

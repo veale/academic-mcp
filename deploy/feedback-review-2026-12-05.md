@@ -1,6 +1,6 @@
 # Live feedback review — 5 December 2026
 
-Reviewed the running `academic_mcp` container on `ssh asahi`, its persistent
+Reviewed the running `academic_mcp` container on the server, its persistent
 feedback inbox, recent service warnings, acquisition queue, and selected cached
 texts. Changes are in this checkout; the running service and feedback statuses
 were not changed.
@@ -48,7 +48,7 @@ revalidation, native Zotero types/venue fields, DataCite fallback, Web API-only
 saving, short JSTOR scan detection, OCR of page ranges, cache-hit imports, and
 an acquisition blocker older than the visible jobs page.
 
-Read-only checks using cached text copied from Asahi reject both
+Read-only checks using cached text copied from the server reject both
 `10.2307/837500` and `10.2307/2606571`: their retrieved document declares
 `10.1017/S0008197300006632`. The live metadata lookup for
 `10.48550/arXiv.1702.06820` resolves through DataCite to *EOMM: An Engagement

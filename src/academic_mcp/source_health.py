@@ -124,6 +124,27 @@ async def _heinonline() -> str:
     return f"{len(hits)} hits"
 
 
+async def _proquest() -> str:
+    from . import proquest
+    if not proquest.available():
+        raise Skip("ProQuest is not configured (needs GOST_PROXY_URL)")
+    total, records = await proquest.search("algorithmic accountability", limit=3)
+    assert records, "no theses for 'algorithmic accountability' (exit IP no longer registered?)"
+    return f"{total} theses match"
+
+
+async def _proquest_pdf() -> str:
+    from . import proquest
+    if not proquest.available():
+        raise Skip("ProQuest is not configured (needs GOST_PROXY_URL)")
+    _, records = await proquest.search("algorithmic accountability", limit=10)
+    rec = next((r for r in records if r.has_pdf), None)
+    assert rec, "no thesis with a PDF among the first ten"
+    path = await proquest.fetch_pdf(rec.doc_id)
+    assert path, f"no PDF for ProQuest document {rec.doc_id} (signed media link changed?)"
+    return f"{path.stat().st_size // 1024} KB"
+
+
 async def _overton() -> str:
     from . import overton
     if not overton.available():
@@ -204,6 +225,7 @@ QUICK: dict[str, Probe] = {
     "primo": _primo,
     "core_search": _core_search,
     "heinonline": _heinonline,
+    "proquest": _proquest,
     "overton": _overton,
     "zotero_web_api": _zotero_web_api,
     "scrapling": _scrapling,
@@ -213,6 +235,7 @@ QUICK: dict[str, Probe] = {
 # Slow probes that move whole files: run daily, or on request.
 FULL: dict[str, Probe] = {
     "core_download": _core_download,
+    "proquest_pdf": _proquest_pdf,
     "browser_pdf_via_proxy": _browser_pdf,
 }
 

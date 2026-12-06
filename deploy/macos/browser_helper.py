@@ -4,7 +4,7 @@
 # ///
 """Local, single-browser acquisition prototype. Run with `uv run --script`.
 
-This does not yet connect to Asahi's fetch queue or save into Academic's cache.
+This does not yet connect to the server's fetch queue or save into Academic's cache.
 Browser credentials and captured HTML stay in the user's application directory.
 """
 

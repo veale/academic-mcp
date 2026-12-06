@@ -68,6 +68,51 @@ _PREPRINT_DOI_PREFIXES = (
 _TITLE_NOISE = re.compile(r"[^a-z0-9 ]+")
 
 
+# ProQuest theses fetched per search: enough for the reranker to pick from.
+_THESIS_FETCH_CAP = 15
+
+_THESIS_INTENT = re.compile(
+    r"\b(?:thes[ie]s|dissertations?|doctoral|ph\.?\s?d|dphil|masters?'?s? (?:thesis|research)|pqdt)\b",
+    re.IGNORECASE,
+)
+
+
+def wants_theses(*texts: "str | list[str] | None") -> bool:
+    """Whether the query asks for theses, which lifts the cap on them."""
+    for t in texts:
+        for s in (t if isinstance(t, list) else [t]):
+            if s and _THESIS_INTENT.search(str(s)):
+                return True
+    return False
+
+
+def _is_thesis(hit) -> bool:
+    return (hit.work_type or "").lower() in ("dissertation", "thesis")
+
+
+def thesis_cap(limit: int) -> int:
+    """External theses allowed among the first *limit* results: 1 of 5, 3 of 10, 5 of 20."""
+    return max(1, (limit + 2) // 4)
+
+
+def cap_theses(results: list, limit: int) -> list:
+    """Keep the best-ranked few external theses in place; move the rest to the end.
+
+    Library items are never moved: a thesis the user saved is theirs.
+    Order is otherwise unchanged, so the reranker's judgement stands.
+    """
+    allowed = thesis_cap(limit)
+    kept, deferred, seen = [], [], 0
+    for r in results:
+        if _is_thesis(r) and not r.in_zotero:
+            seen += 1
+            if seen > allowed:
+                deferred.append(r)
+                continue
+        kept.append(r)
+    return kept + deferred
+
+
 def normalize_title(title: str | None) -> str:
     """Collapse a title to a comparable key for dedup.
 
@@ -931,6 +976,32 @@ async def search_papers(
             ))
         return out
 
+    async def fetch_proquest_theses() -> list[SearchHit]:
+        from .. import proquest
+
+        out: list[SearchHit] = []
+        for rec in await proquest.search_theses(
+            query, limit=min(per_source_limit, _THESIS_FETCH_CAP),
+            start_year=start_year, end_year=end_year,
+        ):
+            out.append(SearchHit(
+                title=rec.title,
+                authors=rec.display_authors(),
+                year=rec.year or None,
+                doi=None,
+                abstract=rec.abstract or None,
+                citations=None,
+                venue=rec.database or "ProQuest Dissertations & Theses Global",
+                found_in=["proquest_theses"],
+                in_zotero=False,
+                has_oa_pdf=False,
+                s2_id=None,
+                url=rec.page_url,
+                # No ISBN: a thesis is read by its ProQuest URL, not as a book.
+                work_type="dissertation",
+            ))
+        return out
+
     async def fetch_primo() -> list[SearchHit]:
         primo_results = await apis.primo_search(
             query, limit=per_source_limit,
@@ -1026,6 +1097,12 @@ async def search_papers(
             tasks["heinonline"] = asyncio.ensure_future(_timed("heinonline", fetch_heinonline()))
     if domain_hint == "law" and source in ("all", "core") and config.core_api_key:
         tasks["core_law"] = asyncio.ensure_future(_timed("core_law", fetch_core_law()))
+    if source in ("all", "proquest"):
+        from .. import proquest as _pq
+        if _pq.available():
+            tasks["proquest_theses"] = asyncio.ensure_future(
+                _timed("proquest_theses", fetch_proquest_theses())
+            )
     if source in ("all", "primo") and (config.primo_domain and config.primo_vid):
         tasks["primo"] = asyncio.ensure_future(_timed("primo", fetch_primo()))
     if (
@@ -1060,6 +1137,7 @@ async def search_papers(
         "primo_law",
         "heinonline",
         "core_law",
+        "proquest_theses",
     ]
 
     results: list[SearchHit] = []
@@ -1271,6 +1349,14 @@ async def search_papers(
                 reverse=True,
             )
         _timings["scite"] = time.perf_counter() - _t_scite
+
+    # ── Theses: a few, unless asked for ─────────────────────────────
+    # Dissertation abstracts are long and topical, so they score well with
+    # the reranker and could fill the list on their own. Keep the best few
+    # where they rank and move the rest to the end, unless theses were asked
+    # for (source='proquest' or a query that mentions theses).
+    if source != "proquest" and not wants_theses(query, semantic_query):
+        results = cap_theses(results, limit)
 
     # External-only mode: drop anything already in the local library. External
     # hits that match a library DOI were flagged in_zotero via the DOI index.

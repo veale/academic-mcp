@@ -30,6 +30,13 @@ def offline_identity_metadata(monkeypatch):
     monkeypatch.setattr(fetch, "_expected_for", AsyncMock(return_value={}))
 
 
+@pytest.fixture(autouse=True)
+def proquest_off(monkeypatch):
+    """No live ProQuest calls: tests that exercise it switch it back on."""
+    from academic_mcp.config import config
+    monkeypatch.setattr(config, "proquest_enabled", False)
+
+
 @pytest.fixture
 def mock_aiosqlite_connection():
     """Create a mock aiosqlite connection with proper row factory."""

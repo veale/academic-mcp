@@ -3,7 +3,7 @@ name: Build & publish Docker image (multi-arch)
 # Builds linux/amd64 and linux/arm64 natively (no QEMU) on GitHub's
 # native runners, then merges them into a single multi-arch manifest.
 # Pulling `ghcr.io/owner/academic-mcp:latest` from either an Intel host
-# or an ARM64 host (Asahi, Apple Silicon Linux, Graviton, etc.) resolves
+# or an ARM64 host (Apple Silicon Linux, Graviton, etc.) resolves
 # to the right image automatically.
 #
 # Per-arch build: ~5–10 min cold, ~1–3 min warm (GHA layer cache, scoped

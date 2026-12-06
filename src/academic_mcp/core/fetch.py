@@ -1278,6 +1278,96 @@ async def _hein_url_tier(
 
 
 # ---------------------------------------------------------------------------
+# ProQuest (theses, aggregated journals; IP-authenticated through the proxy)
+# ---------------------------------------------------------------------------
+
+async def _proquest_html(
+    record, doi: str, mode: str, section_name, range_start, range_end, metadata: dict,
+) -> FetchedArticle | None:
+    """A ProQuest document's HTML full text, gated and cached; None if absent or rejected."""
+    from .. import proquest as _pq
+
+    fragment = await _pq.fetch_fulltext_html(record.doc_id)
+    if not fragment:
+        return None
+    extraction = await content_extractor.extract_article_with_sections(
+        f"<html><body><article>{fragment}</article></body></html>", record.page_url,
+    )
+    if not extraction:
+        return None
+    raw = extraction["text"]
+    sections = extraction["sections"] or content_extractor.detect_sections_from_text(raw)
+    cached = _accept_text(
+        doi, raw, "proquest_html",
+        sections=sections,
+        section_detection=extraction["section_detection"] if extraction["sections"] else "text_heuristic",
+        word_count=extraction["word_count"],
+        metadata=metadata,
+        page_title=record.title,
+        page_doi=record.doi,
+    )
+    if cached is None:
+        return None
+    return _apply_mode_filter(cached, mode, section_name, range_start, range_end)
+
+
+async def _proquest_url_tier(
+    url: str, doi: str, pages_str, mode: str, section_name, range_start, range_end,
+) -> "tuple[FetchedArticle | None, Path | None]":
+    """Read a ProQuest document: its record first, then the PDF (or HTML full text).
+
+    The record (and, for a thesis, its university, degree and pages from the
+    abstract page) becomes the expected work, so the file is identity-checked
+    against it, and is kept in the cache entry for saving to Zotero. Returns
+    (result, pdf_path): the path is set only when a PDF was downloaded and is
+    still to be cached.
+    """
+    from .. import proquest as _pq
+
+    doc_id = _pq.doc_id_from_url(url)
+    record = None
+    try:
+        record = await _pq.lookup_id(doc_id)
+    except Exception as exc:
+        logger.warning("URL tier: ProQuest record lookup failed for %s: %s", doc_id, exc)
+    if record is not None:
+        details: dict = {}
+        if record.is_thesis:
+            try:
+                details = await _pq.fetch_details(doc_id)
+            except Exception as exc:
+                logger.info("URL tier: ProQuest details failed for %s: %s", doc_id, exc)
+        _set_expected({"title": record.title, "authors": [a.split(",")[0].strip() for a in record.authors],
+                       "year": record.year, "venue": details.get("University/institution") or record.venue})
+        _current_ctx().expected["proquest"] = {"record": record.as_dict(), "details": details}
+    try:
+        if record is None or record.has_pdf:
+            path = await _pq.fetch_pdf(doc_id)
+            if path:
+                return None, path
+        if record is not None and record.has_html and not pages_str:
+            meta = {"title": record.title, "url": record.page_url}
+            return await _proquest_html(record, doi, mode, section_name, range_start, range_end, meta), None
+    except Exception as exc:
+        logger.warning("URL tier: ProQuest fetch failed for %s: %s", doc_id, exc)
+    return None, None
+
+
+async def _proquest_doi_record(doi: str):
+    """ProQuest's record for a DOI when it carries full text, else None (never raises)."""
+    from .. import proquest as _pq
+
+    if not _pq.available() or not _is_real_doi(doi):
+        return None
+    try:
+        record = await _pq.lookup_doi(doi)
+    except Exception as exc:
+        logger.info("ProQuest DOI lookup failed for %s: %s", doi, exc)
+        return None
+    return record if record is not None and record.has_fulltext else None
+
+
+# ---------------------------------------------------------------------------
 # Short DOI resolution
 # ---------------------------------------------------------------------------
 
@@ -1709,6 +1799,12 @@ async def _fetch_article(
         # Synthesize a stable cache key so the article cache works uniformly.
         doi = f"zotero:{zotero_key}"
     if not doi and url:
+        from .. import proquest as _pq_url
+        if _pq_url.is_proquest_url(url):
+            # Search, abstract, PDF and session-token forms of one document
+            # share one cache entry.
+            url = _pq_url.canonical_url(_pq_url.doc_id_from_url(url))
+    if not doi and url:
         # URL-only: synthesize a stable cache key from the URL hash.
         _url_hash = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
         doi = f"url:{_url_hash}"
@@ -2059,6 +2155,16 @@ async def _fetch_article(
                             )
                             if _url_pdf_path:
                                 _url_pdf_source = "heinonline"
+                        from .. import proquest as _pq
+                        if not _hein_handled and _pq.is_proquest_url(url) and _pq.available():
+                            # ProQuest docview pages: signed in by IP through the
+                            # proxy; the PDF is behind a signed media URL.
+                            _hein_handled = True
+                            result, _url_pdf_path = await _proquest_url_tier(
+                                url, doi, pages_str, mode, section_name, range_start, range_end,
+                            )
+                            if _url_pdf_path:
+                                _url_pdf_source = "proquest"
 
                         # Fast path: URL ends in .pdf — try direct download first.
                         if not _hein_handled and not _url_pdf_path and _url_path_lower.endswith(".pdf"):
@@ -2382,6 +2488,27 @@ async def _fetch_article(
                                     if result:
                                         break
 
+                    # ── Step 2d: ProQuest (aggregated journals, by DOI) ──────────────
+                    # Plain HTTP through the institutional proxy, a few seconds,
+                    # and usually the publisher's PDF; tried before the slow
+                    # browser tiers. A record with only HTML full text waits
+                    # until after them, since a publisher PDF is better.
+                    _pq_record = None
+                    if result is None and not force_html:
+                        _pq_record = await _proquest_doi_record(doi)
+                        if _pq_record is not None and _pq_record.has_pdf:
+                            from .. import proquest as _pq
+                            try:
+                                _pq_path = await _pq.fetch_pdf(_pq_record.doc_id)
+                            except Exception as _pqe:
+                                logger.info("ProQuest PDF failed for %s: %s", doi, _pqe)
+                                _pq_path = None
+                            if _pq_path:
+                                result = await _cache_pdf_and_return(
+                                    _pq_path, doi, "proquest",
+                                    pages_str, mode, section_name, range_start, range_end,
+                                )
+
                     # ── Step 3: Scrapling fetch of DOI landing page ──────────────────
                     #
                     # For normal fetches: delegates to _extract_from_landing_page which
@@ -2500,6 +2627,17 @@ async def _fetch_article(
                                 )
                                 if result:
                                     break
+
+                    # ── Step 5b: ProQuest HTML full text ─────────────────────────────
+                    if (result is None and _pq_record is not None and _pq_record.has_html
+                            and not pages_str):
+                        try:
+                            result = await _proquest_html(
+                                _pq_record, doi, mode, section_name, range_start, range_end,
+                                dict(cite_meta),
+                            )
+                        except Exception as _pqe:
+                            logger.info("ProQuest HTML failed for %s: %s", doi, _pqe)
 
                     # ── Step 6: HeinOnline (law review + institutional proxy) ────────
                     # SSRN papers carry no journal ("SSRN Electronic Journal"),

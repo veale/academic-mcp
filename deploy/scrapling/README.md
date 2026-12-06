@@ -1,4 +1,4 @@
-# Managed Scrapling on Asahi
+# Managed Scrapling on the server
 
 The service uses Scrapling 0.5.1 from a digest-pinned, multi-architecture image,
 with matching Patchright Chromium installed. Startup runs Python directly:
@@ -43,7 +43,7 @@ Container limits are 4 GiB RAM, no extra swap, two CPU cores, 1,024 tasks and
 limit alone would not have fixed the leak.
 
 `SCRAPLING_SESSION_IDLE_SECONDS` and `SCRAPLING_CALL_TIMEOUT_SECONDS` adjust the
-session idle and operation deadlines. Defaults above are installed on Asahi.
+session idle and operation deadlines. Defaults above are installed on the server.
 
 ## Authentication and persistence
 
@@ -86,7 +86,7 @@ SCRAPLING_ENV_FILE=/private/backend.env bash deploy/docker-run-scrapling.sh
 For an existing installation, `deploy/upgrade-browser-server.py` supports
 `--name`, `--health-port`, `--health-path` and a private `--config-patch` file.
 It preserves network addresses, mounts, environment and labels, keeps a stopped
-rollback container and restores it automatically on startup failure. The Asahi
+rollback container and restores it automatically on startup failure. The server
 release bundle includes its deployment-specific private patches.
 
 ```sh

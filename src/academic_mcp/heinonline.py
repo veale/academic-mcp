@@ -10,7 +10,7 @@ stand in the way of plain HTTP, and both are followed here:
 * the PDF request (``PrintRequest``) answers with a page that redirects by
   script to ``PDFsearchable?…``, which serves the PDF.
 
-Measured December 2026 from asahi: a 20-result search in ~7 s, a 68-page
+Measured December 2026 through the proxy: a 20-result search in ~7 s, a 68-page
 article PDF in ~2 s. A headless browser was slower and hung on the PDF
 (a navigation that becomes a download never finishes).
 

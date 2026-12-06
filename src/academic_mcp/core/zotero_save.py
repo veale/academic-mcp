@@ -234,3 +234,74 @@ async def save_heinonline_article(cached) -> str:
         return f"Zotero: saved as journal article {key} with the PDF attached ({source})."
     return (f"Zotero: saved as journal article {key}, but attaching the PDF failed "
             f"({zotero_import._last_attachment_error or 'unknown error'}).")
+
+
+# ---------------------------------------------------------------------------
+# ProQuest documents (theses above all) read through fetch_fulltext
+# ---------------------------------------------------------------------------
+
+async def save_proquest_document(cached) -> str:
+    """Save a ProQuest document that was read, with its PDF attached.
+
+    A thesis becomes a Zotero thesis with ProQuest's own record: university,
+    degree (as the thesis type), place, date, page count, language, advisor
+    (as contributor), thesis number, and department, committee and ISBN in
+    Extra. Other documents become a report or journal article. Same guards as
+    HeinOnline: nothing is written unless the text passed the identity check,
+    and nothing is added when the library already holds the work.
+    """
+    from datetime import UTC, datetime
+    from pathlib import Path
+
+    from .. import proquest, zotero, zotero_import, zotero_sqlite
+
+    meta = (cached.metadata or {}) if cached is not None else {}
+    stored = meta.get("proquest")
+    if not isinstance(stored, dict) or not (stored.get("record") or {}).get("title"):
+        return ("Zotero: not saved — save_to_zotero works for ProQuest documents read by URL; "
+                "use zotero_save_items for other works.")
+    verdict = meta.get("identity") or {}
+    if verdict.get("status") != "pass":
+        return ("Zotero: not saved — the text was not confirmed to be this document "
+                f"(identity {verdict.get('status') or 'unchecked'}).")
+    if not (zotero.zot_config.web_api_available or zotero.zot_config.local_enabled):
+        return "Zotero: not saved — no writable Zotero API is configured."
+
+    fields = proquest.ProQuestRecord.__dataclass_fields__
+    record = proquest.ProQuestRecord(**{k: v for k, v in stored["record"].items() if k in fields})
+    details = stored.get("details") or {}
+    if record.is_thesis and not details:
+        try:
+            details = await proquest.fetch_details(record.doc_id)
+        except Exception as exc:
+            logger.info("ProQuest details for %s failed: %s", record.doc_id, exc)
+    try:
+        existing, _ = await zotero_sqlite.resolve_reference(record.page_url)
+        if existing is not None:
+            return f"Zotero: already in the library as item {existing.key} ('{existing.title}'); nothing added."
+        surname = (record.authors[0].split(",")[0].strip() if record.authors else "")
+        matches = await zotero_sqlite.find_by_title(" ".join(x for x in (record.title, surname, record.year) if x))
+        if matches:
+            item = matches[0][0]
+            return f"Zotero: already in the library as item {item.key} ('{item.title}'); nothing added."
+    except Exception as exc:
+        logger.debug("Library lookup before saving %s failed: %s", record.title, exc)
+
+    item = proquest.zotero_item(record, details)
+    item["accessDate"] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    item["tags"] = [{"tag": "fetched-document"}]
+    kind = {"thesis": "thesis", "report": "report"}.get(item["itemType"], "journal article")
+    key, error, _ = await zotero_import._create_zotero_item(item)
+    if not key:
+        return f"Zotero: not saved — {zotero_import._friendly_import_error(error or 'unknown error')}"
+    zotero.invalidate_doi_index()
+
+    pdf = Path(cached.pdf_path) if cached.pdf_path else None
+    if pdf is None or not pdf.exists():
+        return f"Zotero: saved as {kind} {key}; no PDF was on hand to attach."
+    authors_only = [c for c in item.get("creators", []) if c.get("creatorType") == "author"]
+    name = zotero_import._generate_pdf_filename({**item, "creators": authors_only, "date": record.year})
+    if await zotero_import._attach_pdf_to_item(key, pdf, name):
+        return f"Zotero: saved as {kind} {key} with the PDF attached."
+    return (f"Zotero: saved as {kind} {key}, but attaching the PDF failed "
+            f"({zotero_import._last_attachment_error or 'unknown error'}).")

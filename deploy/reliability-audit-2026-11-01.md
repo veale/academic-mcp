@@ -1,6 +1,6 @@
 # Academic MCP reliability audit — 1 November 2026
 
-The fixes are deployed to `academic_mcp` on `ssh asahi`. The existing Zotero
+The fixes are deployed to `academic_mcp` on the server. The existing Zotero
 key was granted write access during the audit. No credentials were copied
 into this report or the source changes.
 
@@ -39,7 +39,7 @@ into this report or the source changes.
   the route decision. `INSTITUTIONAL_PROXY_AUTO=false` restores explicit
   opt-in. URL-driven PDF downloads also try the institutional route.
 - The configured university proxy worked during testing: external requests
-  exited through `144.82.238.246`, distinct from the direct connection.
+  exited through the institution's address, distinct from the direct connection.
 
 ## SQLite and Zotero versions
 
@@ -47,7 +47,7 @@ The Zotero application installed on this Mac reports version 9. Its local
 API should not be treated as a writable Web API. Current Zotero documentation
 specifies local writes in Zotero 10+, with a separately authorized local key
 and server identity header. The old `allowWriteAccess` assumption is not the
-current supported authorization protocol. The running Asahi service now
+current supported authorization protocol. The running service now
 uses the authenticated Web API for imports and does not depend on that path.
 
 The server's mirror uses WAL and was readable, with a recent `.last-sync`.
@@ -143,7 +143,7 @@ not just the presence of an MD5 in Zotero metadata. Group libraries continue
 using Zotero File Storage. The status tool identifies the selected backend.
 
 The repaired PDFs are downloaded back through WebDAV and compared against
-their Zotero metadata hash. The receipt is stored on Asahi at
+their Zotero metadata hash. The receipt is stored on the server at
 `/home/mv/docker-binds/academic-mcp/cache/webdav-repair-20261101.json`.
 The full suite passes 272 tests after integrating the current upstream main.
 

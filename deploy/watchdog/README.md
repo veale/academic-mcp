@@ -6,7 +6,7 @@ the daemon is starting (for example after an automatic moby-engine upgrade).
 and has a start error recorded in `.State.Error`. Containers stopped with
 `docker stop` have no such error and are left alone.
 
-Install as a user timer (needs `loginctl enable-linger $USER`, already set on asahi),
+Install as a user timer (needs `loginctl enable-linger $USER`),
 from this directory:
 
 ```sh

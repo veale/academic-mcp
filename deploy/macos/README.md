@@ -38,7 +38,7 @@ Zotero Storage; personal libraries use configured WebDAV or Zotero Storage.
 1. Reuse the article tab without navigating if it is already the requested URL.
 2. Perform bounded rendering/scrolling; pause for sign-in or browser checks.
 3. Run Zotero's publisher translator without creating library items.
-4. Deliver HTML to Asahi for article identity checks, extraction and caching.
+4. Deliver HTML to the server for article identity checks, extraction and caching.
 5. Try the translator's PDF URL with Connector's cookie-aware downloader.
 6. If HTML is unavailable, allow one visible PDF/reader attempt in the spare tab.
 7. Try UCL's library-proxy entry once if necessary, or pause for review.

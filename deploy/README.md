@@ -305,7 +305,7 @@ another process to protect its HNSW index. The default tool call is incremental
 and resumable; it does not wipe existing vectors.
 
 Duration is roughly equivalent to the initial MacBook build, modulated by
-Asahi's CPU.  Monitor progress:
+the server's CPU.  Monitor progress:
 
 ```bash
 docker exec academic_mcp watch -n 5 \
@@ -485,7 +485,7 @@ not rsync just the live main file. The updated launch-agent template watches
 `zotero.sqlite`, `zotero.sqlite-wal`, and the older journal file. Only the
 backup is normalised to journal mode DELETE and validated before publication.
 The original Zotero database is never checkpointed or reconfigured by this
-script. Published snapshots are opened read-only and immutable on Asahi and
+script. Published snapshots are opened read-only and immutable on the server and
 atomically replaced, avoiding redundant shadow copies and WAL sidecars.
 
 Semantic indexing now maintains `index-state.sqlite` beside Chroma. On its

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Mac → Asahi sync for academic-mcp.
+# Mac → server sync for academic-mcp.
 # Three jobs:
 #   1. SQLite snapshot via .backup (safe while Zotero is open).
 #   2. rsync the snapshot to REMOTE_DIR/zotero.sqlite (atomic rename).

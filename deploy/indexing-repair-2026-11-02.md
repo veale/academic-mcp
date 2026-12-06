@@ -58,7 +58,7 @@ Manual maintenance must use the owning server's MCP tools, not another Python
 process opening its Chroma directory. This also avoids serving from an old
 in-memory HNSW view while another process writes the underlying files.
 
-The pre-repair backup is retained on Asahi as
+The pre-repair backup is retained on the server as
 `/home/mv/docker-binds/academic-mcp/cache/chroma-before-20261102`.
 The interrupted cache was retained separately for diagnosis. Source metadata,
 PDF caches and WebDAV files were retained throughout.
