@@ -10,7 +10,7 @@ from pydantic import BaseModel
 from .. import text_cache as tc
 from ..core import fetch as core_fetch
 from ..core import in_article as core_in_article
-from ..core.highlights import offsets_to_pdf_rects
+from ..core.highlights import offsets_to_pdf_rects, ensure_charmap
 from ..core.types import ArticleId, FetchMode, InArticleResult, PageRects
 from .app import AuthRequired
 
@@ -47,6 +47,8 @@ class ArticleMetaResponse(BaseModel):
     content_warnings: list[str] = []
     rejected_sources: list[dict] = []
     truncated: bool = False
+    pending: bool = False
+    fetch_job: dict | None = None
 
 
 class ArticleTextResponse(BaseModel):
@@ -56,6 +58,7 @@ class ArticleTextResponse(BaseModel):
     sections: list[dict]
     section_detection: str
     word_count: int
+    content_hash: str
 
 
 class HighlightChunk(BaseModel):
@@ -69,6 +72,7 @@ class HighlightChunk(BaseModel):
 
 class HighlightsResponse(BaseModel):
     cache_key: str
+    content_hash: str
     chunks: list[HighlightChunk]
     page_dimensions: dict[int, list[float]] = {}  # page_index -> [width_pts, height_pts]
 
@@ -101,7 +105,12 @@ async def get_article(
         return await _get_document(url, use_proxy)
 
     identifier = ArticleId(doi=doi, zotero_key=zotero_key, url=url, isbn=isbn, ref=ref)
-    fa = await core_fetch.fetch_article(identifier, mode="sections", use_proxy=use_proxy)
+    from ..core import fetch_jobs
+    key = fetch_jobs.request_key("web-article", {**identifier.model_dump(), "use_proxy": use_proxy})
+    done, fa = await fetch_jobs.wait_for_result(
+        key, lambda: core_fetch.fetch_article(identifier, mode="sections", use_proxy=use_proxy))
+    if not done:
+        return _pending_article(doi or isbn or zotero_key or url or ref or "", key)
 
     if fa.error and not fa.text and not fa.cache_key and not fa.word_count:
         return ArticleMetaResponse(
@@ -165,7 +174,12 @@ async def _get_document(url: str, use_proxy: bool) -> ArticleMetaResponse:
     """Any document at a URL (PDF, Word, PowerPoint, Excel, HTML) → reader."""
     from ..core import documents as core_documents
 
-    res = await core_documents.fetch_document(url, mode="sections", use_proxy=use_proxy)
+    from ..core import fetch_jobs
+    key = fetch_jobs.request_key("web-document", {"url": url, "use_proxy": use_proxy})
+    done, res = await fetch_jobs.wait_for_result(
+        key, lambda: core_documents.fetch_document(url, mode="sections", use_proxy=use_proxy))
+    if not done:
+        return _pending_article(url, key)
     cached = res.cached
     if res.error or cached is None:
         return ArticleMetaResponse(
@@ -188,6 +202,15 @@ async def _get_document(url: str, use_proxy: bool) -> ArticleMetaResponse:
             html=bool(art and art.html_path and Path(art.html_path).exists()),
             text=True,
         ),
+    )
+
+
+def _pending_article(identifier: str, key: str) -> ArticleMetaResponse:
+    from ..core import fetch_jobs
+    return ArticleMetaResponse(
+        doi=identifier, cache_key="", source="", word_count=0, section_count=0,
+        section_detection="none", metadata={}, viewers=ArticleViewers(),
+        pending=True, fetch_job=fetch_jobs.status(key),
     )
 
 
@@ -220,6 +243,7 @@ async def get_article_text(cache_key: str = Query(...)) -> ArticleTextResponse:
         sections=sections,
         section_detection=article.section_detection,
         word_count=article.word_count,
+        content_hash=tc.content_hash(article.text),
     )
 
 
@@ -233,7 +257,11 @@ async def get_article_html(cache_key: str = Query(...)):
     html_path = art.html_path if art else None
     if not html_path or not Path(html_path).exists():
         raise HTTPException(status_code=404, detail="HTML not available for this article")
-    return FileResponse(html_path, media_type="text/html")
+    return FileResponse(html_path, media_type="text/html", headers={
+        "Content-Security-Policy": "sandbox; default-src 'none'; img-src data: https:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -282,46 +310,6 @@ async def _resolve_item_key(article, explicit: str | None) -> str | None:
     return None
 
 
-def _strip_chunk_prefix(snippet: str) -> str:
-    """Remove the chunking-prefix (title / section header) from a chunk snippet.
-
-    `chunking._section_chunks` and the ft_cache path both prepend a
-    ``"{header}\\n\\n{body}"`` block.  Strip everything up to the first ``\\n\\n``
-    to get back to text that exists in cached.text.
-    """
-    if not snippet:
-        return ""
-    parts = snippet.split("\n\n", 1)
-    return parts[1] if len(parts) == 2 else snippet
-
-
-def _align_offsets_to_text(
-    text: str, snippet: str, source: str, fallback: tuple[int, int],
-) -> tuple[int, int] | None:
-    """Map a chunk's offsets onto *text* (the cached.text body).
-
-    - ``article_section`` chunks already use cached.text coordinates — trust
-      the recorded ``char_start``/``char_end`` directly.
-    - Everything else (ft_cache slices, abstract-only chunks) was indexed
-      against a different text source, so we string-search the snippet body
-      (sans prefix) inside cached.text and recover a real range.
-
-    Returns ``None`` when no alignment can be found — caller drops the chunk.
-    """
-    cs, ce = fallback
-    if source == "article_section" and 0 <= cs < ce <= len(text):
-        return cs, ce
-    body = _strip_chunk_prefix(snippet).strip()
-    if not body:
-        return None
-    probe = body[:80]
-    found = text.find(probe)
-    if found < 0:
-        return None
-    span_len = max(ce - cs, len(probe))
-    return found, min(found + span_len, len(text))
-
-
 @router.get("/api/article/highlights", dependencies=[AuthRequired])
 async def get_article_highlights(
     cache_key: str = Query(...),
@@ -335,6 +323,7 @@ async def get_article_highlights(
 
     text = article.text or ""
     chunks: list[HighlightChunk] = []
+    map_data = await ensure_charmap(cache_key, article)
 
     # ── Tier 1: semantic chunks from the Zotero index ──────────────────
     item_key = await _resolve_item_key(article, zotero_key)
@@ -344,18 +333,13 @@ async def get_article_highlights(
             idx = get_semantic_index()
             sem = await idx.search_within_item(q, item_key, k=k)
             for c in sem:
-                aligned = _align_offsets_to_text(
-                    text, c.get("snippet", ""),
-                    c.get("chunk_source", ""),
-                    (c["char_start"], c["char_end"]),
-                )
-                if not aligned:
+                from ..core.passages import align_hit
+                aligned = align_hit(c, article)
+                if not aligned["offsets_valid"]:
                     continue
-                cs, ce = aligned
-                # Show the body without the chunk prefix in the UI.
-                snippet_body = _strip_chunk_prefix(c.get("snippet", "")) or text[cs:ce]
-                snippet_for_ui = snippet_body[:300]
-                rects = offsets_to_pdf_rects(cache_key, [(cs, ce)])
+                cs, ce = aligned["char_start"], aligned["char_end"]
+                snippet_for_ui = text[cs:ce][:300]
+                rects = offsets_to_pdf_rects(cache_key, [(cs, ce)], data=map_data) if map_data is not None else []
                 chunks.append(HighlightChunk(
                     score=float(c.get("score") or 0.0),
                     char_start=cs,
@@ -381,8 +365,8 @@ async def get_article_highlights(
             for term_result in result.term_results:
                 for match in term_result.matches:
                     rects = offsets_to_pdf_rects(
-                        cache_key, [(match.char_start, match.char_end)]
-                    )
+                        cache_key, [(match.char_start, match.char_end)], data=map_data
+                    ) if map_data is not None else []
                     chunks.append(HighlightChunk(
                         score=float(match.bm25_score or 1.0),
                         char_start=match.char_start,
@@ -414,6 +398,7 @@ async def get_article_highlights(
 
     return HighlightsResponse(
         cache_key=cache_key,
+        content_hash=tc.content_hash(text),
         chunks=top_chunks,
         page_dimensions=page_dimensions,
     )

@@ -202,6 +202,11 @@ class AcquisitionWorker:
         self.active = job["id"]
         self.browser.remote_job = {"id": job["id"], "state": job["state"]}
         if first:
+            # A server-side defer/cancel releases the previous job's page.
+            # Its local pause must not be inherited by a newly leased request.
+            self.finish_download_session()
+            self.browser.waiting_for_login = False
+            self.browser.pause_reason = None
             recovered = self.recovery.get("id") == job["id"]
             if not recovered:
                 self.recovery = {"id": job["id"], "route": "direct",

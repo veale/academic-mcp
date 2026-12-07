@@ -985,7 +985,7 @@ _CHARMAP_LOOKAHEAD = 120
 _PAGE_HEADER_RE: re.Pattern[str] = re.compile(r"\n--- Page (\d+) ---\n")
 
 
-def build_charmap_bytes(source: "Path | bytes", text: str) -> bytes:
+def build_charmap_bytes(source: "Path | bytes", text: str, *, markdown: bool = False) -> bytes:
     """Build a per-character charmap aligning *text* to PyMuPDF rawdict data.
 
     Returns a flat bytes object with one ``_CHARMAP_RECORD_SIZE``-byte record
@@ -1007,6 +1007,8 @@ def build_charmap_bytes(source: "Path | bytes", text: str) -> bytes:
     emitting a null record.  This covers filtered-out footnote runs which are
     present in rawdict but absent from the extracted text.
     """
+    if markdown:
+        return _markdown_charmap(source, text)
     doc = _open_doc(source)
 
     # Build per-page char lists: [(char, x0, y0, x1, y1), ...]
@@ -1067,6 +1069,48 @@ def build_charmap_bytes(source: "Path | bytes", text: str) -> bytes:
         if not found:
             out.extend(_NULL_CHARMAP_RECORD)
 
+    return bytes(out)
+
+
+def _markdown_charmap(source: "Path | bytes", text: str) -> bytes:
+    """Align PDF lines to Markdown without mapping generated formatting.
+
+    Whole-line anchors tolerate Markdown emphasis, links and table separators.
+    Ambiguous out-of-order lines are left unmapped rather than guessed. Page
+    numbers come from the PDF, so Markdown needs no injected page delimiters.
+    """
+    import unicodedata
+
+    def normalized(chars):
+        letters, origins = [], []
+        for i, char in enumerate(chars):
+            for c in unicodedata.normalize("NFKC", char).casefold():
+                if c.isalnum():
+                    letters.append(c)
+                    origins.append(i)
+        return "".join(letters), origins
+
+    body, body_positions = normalized(text)
+    out = bytearray(len(text) * _CHARMAP_RECORD_SIZE)
+    cursor = 0
+    with _open_doc(source) as doc:
+        for page_number, page in enumerate(doc):
+            for block in page.get_text("rawdict", sort=True).get("blocks", []):
+                for line in block.get("lines", []):
+                    chars = [ch for span in line.get("spans", []) for ch in span.get("chars", []) if ch.get("c")]
+                    needle, positions = normalized([ch["c"] for ch in chars])
+                    if len(needle) < 4:
+                        continue
+                    found = body.find(needle, cursor)
+                    if found < 0:
+                        found = body.find(needle)
+                        if found < 0 or body.find(needle, found + 1) >= 0:
+                            continue
+                    cursor = found + len(needle)
+                    for j, char_index in enumerate(positions):
+                        offset = body_positions[found + j]
+                        bbox = chars[char_index].get("bbox", (0, 0, 0, 0))
+                        struct.pack_into(_CHARMAP_FMT, out, offset * _CHARMAP_RECORD_SIZE, page_number, *bbox)
     return bytes(out)
 
 

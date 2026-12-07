@@ -71,6 +71,26 @@ def _oa_work(title, doi=None, **kw):
     return work
 
 
+async def test_venue_filter_applies_to_semantic_scholar(stub_sources, monkeypatch):
+    from academic_mcp import apis
+
+    async def papers(*args, **kwargs):
+        return {"data": [_s2_paper("Wrong venue paper", "10.1234/wrong", venue="Other Journal"),
+                         _s2_paper("Right venue paper", "10.1234/right", venue="Nature")]}
+
+    monkeypatch.setattr(apis, "s2_search", papers)
+    results = await core_search.search_papers("q", source="semantic_scholar", venue="Nature")
+    assert [r.doi for r in results] == ["10.1234/right"]
+    assert not await core_search.search_papers("q", source="semantic_scholar", venue="THIS_JOURNAL_DOES_NOT_EXIST")
+
+
+def test_venue_acronyms_and_names_are_distinct():
+    assert core_search.venue_matches("Proceedings of the 2025 CHI Conference on Human Factors in Computing Systems", "CHI")
+    assert core_search.venue_matches("Advances in Neural Information Processing Systems", "NeurIPS")
+    assert not core_search.venue_matches("Nature Communications", "Nature")
+    assert not core_search.venue_matches(None, "Nature")
+
+
 @pytest.mark.asyncio
 async def test_same_doi_from_two_sources_merges(stub_sources, monkeypatch):
     from academic_mcp import apis

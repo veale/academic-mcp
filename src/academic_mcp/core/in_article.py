@@ -9,7 +9,7 @@ from .types import InArticleResult, TermMatch, TermResult
 
 logger = logging.getLogger(__name__)
 
-# Cache BM25 indexes keyed by "{doi}:{text_length}" to avoid rebuilding on
+# Cache BM25 indexes keyed by article identity and content revision to avoid rebuilding on
 # repeated queries to the same article.
 _bm25_cache: dict[str, tuple] = {}
 
@@ -111,7 +111,7 @@ async def search_in_article(
     sections = cached.sections or []
 
     # Build or retrieve BM25 index.
-    cache_key = f"{doi}:{len(text)}"
+    cache_key = f"{doi}:{text_cache.content_hash(text)}"
     if cache_key not in _bm25_cache:
         bm25_index, bm25_windows = _build_bm25_index(text)
         _bm25_cache[cache_key] = (bm25_index, bm25_windows)
@@ -123,7 +123,7 @@ async def search_in_article(
 
     n_segments = 10
     seg_len = max(len(text) // n_segments, 1)
-    segment_texts = [text[i * seg_len : (i + 1) * seg_len] for i in range(n_segments)]
+    segment_texts = [text[i * seg_len : (i + 1) * seg_len if i < n_segments - 1 else len(text)] for i in range(n_segments)]
 
     max_total_chars = config.max_context_length // 2
     total_chars = 0

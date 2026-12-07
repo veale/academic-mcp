@@ -14,6 +14,7 @@ import logging
 import math
 import re
 import time
+from pathlib import Path
 
 from .types import DoiSearchResult, ScitePayload, SearchHit
 
@@ -126,6 +127,29 @@ def normalize_title(title: str | None) -> str:
     norm = _TITLE_NOISE.sub(" ", title.lower())
     norm = " ".join(norm.split())
     return norm if len(norm.split()) >= 5 else ""
+
+
+def venue_matches(name: str | None, requested: str) -> bool:
+    """Match a venue name or a conference acronym, never silently widen it."""
+    import unicodedata
+
+    def words(value):
+        return re.findall(r"\w+", unicodedata.normalize("NFKC", value).casefold())
+
+    actual, query = words(name or ""), words(requested)
+    if not actual or not query:
+        return False
+    if actual == query:
+        return True
+    # Conference metadata commonly includes its year and proceedings wrapper.
+    aliases = {
+        "neurips": ("neural information processing systems",),
+        "nips": ("neural information processing systems",),
+        "chi": ("human factors in computing systems",),
+    }
+    if len(query) == 1 and (requested.strip().isupper() or query[0] in aliases):
+        return query[0] in actual or any(alias in " ".join(actual) for alias in aliases.get(query[0], ()))
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -891,6 +915,8 @@ async def search_papers(
             start_year=start_year, end_year=end_year, venue=venue,
             subfield=subfield,
         )
+        if oa.get("venue_unresolved") and diagnostics is not None:
+            diagnostics["venue_unresolved"] = oa["venue_unresolved"]
         for work in oa.get("results", []):
             doi = apis.extract_doi(work)
             doi_norm = zotero._normalize_doi(doi) if doi else None
@@ -1272,6 +1298,14 @@ async def search_papers(
             _index(rec)
             results.append(rec)
 
+    if venue:
+        # Merge first so records lacking a venue can use another provider's
+        # metadata; only then apply the same filter to every displayed work.
+        original_count = len(results)
+        results = [hit for hit in results if venue_matches(hit.venue, venue)]
+        if diagnostics is not None:
+            diagnostics["venue_filter"] = {"requested": venue, "dropped": original_count - len(results)}
+
     # ── For Zotero items without abstracts, try getting a preview ──
     # Bounded and concurrent: this was a serial await per result, and the PDF
     # page extraction ran synchronously on the event loop.
@@ -1294,10 +1328,8 @@ async def search_papers(
                             preview = preview[:last_period + 1]
                         r.abstract = f"[Preview from Zotero fulltext]: {preview}"
                     elif zot_result and zot_result.get("pdf_path"):
-                        page1 = await asyncio.to_thread(
-                            pdf_extractor.extract_text_by_pages,
-                            zot_result["pdf_path"], 1, 1,
-                        )
+                        from .. import pdf_work
+                        page1 = (await pdf_work.extract(Path(zot_result["pdf_path"]), False, "1"))["text"]
                         if page1.strip():
                             preview = page1.strip()[:600]
                             last_period = preview.rfind(".")

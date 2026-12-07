@@ -22,7 +22,7 @@ from starlette.routing import Route
 from .config import config
 
 _locks: dict[str, asyncio.Lock] = {}
-ACTIVE = ("queued", "claimed", "needs_login", "needs_review")
+ACTIVE = ("queued", "claimed", "needs_login", "needs_review", "deferred")
 LEASE_SECONDS = 600
 
 
@@ -69,6 +69,8 @@ def public(row):
     item = dict(row)
     item.pop("lease", None)
     item["result"] = json.loads(item["result"])
+    item["age_seconds"] = max(0, int(time.time() - item["created"]))
+    item["last_update_age_seconds"] = max(0, int(time.time() - item["updated"]))
     return item
 
 
@@ -90,10 +92,10 @@ async def request_acquisition(doi=None, url=None):
     try:
         await conn.execute("BEGIN IMMEDIATE")
         row = await (await conn.execute(
-            "SELECT * FROM jobs WHERE identity=? AND state IN ('queued','claimed','needs_login','needs_review') ORDER BY created DESC LIMIT 1", (identity,)
+            "SELECT * FROM jobs WHERE identity=? AND state IN ('queued','claimed','needs_login','needs_review','deferred') ORDER BY created DESC LIMIT 1", (identity,)
         )).fetchone()
         if not row:
-            count = await (await conn.execute("SELECT count(*) FROM jobs WHERE state IN ('queued','claimed','needs_login','needs_review')")).fetchone()
+            count = await (await conn.execute("SELECT count(*) FROM jobs WHERE state IN ('queued','claimed','needs_login','needs_review','deferred')")).fetchone()
             if count[0] >= 100:
                 raise ValueError("Desktop acquisition queue is full (100 pending requests)")
             job_id = secrets.token_hex(12)
@@ -132,7 +134,7 @@ async def status(job_id=None):
                         except Exception as exc:
                             result["zotero"] = {"state": "unverified", "message": str(exc)[:300]}
             return result
-        rows = await (await conn.execute("SELECT * FROM jobs ORDER BY created DESC LIMIT 30")).fetchall()
+        rows = await (await conn.execute("SELECT * FROM jobs WHERE state IN ('queued','claimed','needs_login','needs_review','deferred') OR id IN (SELECT id FROM jobs ORDER BY created DESC LIMIT 30) ORDER BY created DESC")).fetchall()
         workers = await (await conn.execute("SELECT id,seen FROM workers")).fetchall()
         # A paused job may be older than the visible page. Always expose the
         # global blocker; a polling worker heartbeat does not mean progress.
@@ -143,24 +145,29 @@ async def status(job_id=None):
         return {"enabled": enabled(), "jobs": [public(row) for row in rows],
                 "counts": {r[0]: r[1] for r in counts},
                 "blocked_by": [public(row) for row in blockers],
-                "message": ("Acquisition waits for the active job. For needs_login or needs_review, "
-                            "complete the action on its desktop, or cancel that job to release the queue.")
-                           if blockers else "No active job blocks the queue.",
+                "message": ("Each worker preserves its own active browser page. Other workers can continue. "
+                            "For needs_login or needs_review, complete the action on that desktop, "
+                            "or defer the job to free that worker without cancelling the request. "
+                            "Resume a deferred job to try it again; cancel only requests no longer needed.")
+                           if blockers else "No active job blocks a worker; deferred requests wait for resume.",
                 "workers": [{"id": r[0], "last_seen": r[1], "online": time.time() - r[1] < 60} for r in workers]}
     finally:
         await conn.close()
 
 
 async def control(job_id, action):
-    if action not in {"resume", "cancel"}:
-        raise ValueError("Expected resume or cancel")
+    if action not in {"resume", "cancel", "defer"}:
+        raise ValueError("Expected resume, defer or cancel")
     conn = await db()
     try:
         if action == "cancel":
             await conn.execute("UPDATE jobs SET state='cancelled',lease=NULL,updated=? WHERE id=? AND state!='complete'", (time.time(), job_id))
+        elif action == "defer":
+            # Explicitly release this page/lease, but retain the research request.
+            await conn.execute("UPDATE jobs SET state='deferred',worker=NULL,lease=NULL,expires=NULL,updated=? WHERE id=? AND state IN ('needs_login','needs_review')", (time.time(), job_id))
         else:
             # A paused worker retains the page; resume does not restart navigation.
-            await conn.execute("UPDATE jobs SET state='queued',retry_at=0,updated=? WHERE id=? AND state IN ('needs_login','needs_review','failed')", (time.time(), job_id))
+            await conn.execute("UPDATE jobs SET state='queued',retry_at=0,updated=? WHERE id=? AND state IN ('needs_login','needs_review','failed','deferred')", (time.time(), job_id))
         await conn.commit()
     finally:
         await conn.close()
@@ -175,19 +182,17 @@ async def claim(worker):
         await conn.execute("BEGIN IMMEDIATE")
         now = time.time()
         await conn.execute("INSERT OR REPLACE INTO workers VALUES(?,?)", (worker, now))
-        # One browser job at a time, including human-paused jobs. Expired active
+        # One browser job per worker, including human-paused jobs. Expired active
         # work is recoverable after a crash; paused jobs require explicit resume.
         await conn.execute("UPDATE jobs SET state='queued',worker=NULL,lease=NULL WHERE state='claimed' AND expires<?", (now,))
-        row = await (await conn.execute("SELECT * FROM jobs WHERE worker=? AND state IN ('claimed','needs_login','needs_review') ORDER BY created LIMIT 1", (worker,))).fetchone()
+        row = await (await conn.execute("SELECT * FROM jobs WHERE worker=? AND (state IN ('claimed','needs_login','needs_review') OR (state='queued' AND lease IS NOT NULL AND retry_at<=?)) ORDER BY created LIMIT 1", (worker, now))).fetchone()
         if not row:
-            blocked = await (await conn.execute("SELECT 1 FROM jobs WHERE state IN ('claimed','needs_login','needs_review') LIMIT 1")).fetchone()
-            if not blocked:
-                row = await (await conn.execute("SELECT * FROM jobs WHERE state='queued' AND retry_at<=? ORDER BY created LIMIT 1", (now,))).fetchone()
-                if row:
-                    await conn.execute("UPDATE jobs SET state='claimed',worker=?,lease=?,expires=?,attempts=attempts+1,updated=? WHERE id=?",
-                                       (worker, secrets.token_hex(24), now + LEASE_SECONDS, now, row["id"]))
+            row = await (await conn.execute("SELECT * FROM jobs WHERE state='queued' AND lease IS NULL AND retry_at<=? ORDER BY created LIMIT 1", (now,))).fetchone()
+            if row:
+                await conn.execute("UPDATE jobs SET state='claimed',worker=?,lease=?,expires=?,attempts=attempts+1,updated=? WHERE id=?",
+                                   (worker, secrets.token_hex(24), now + LEASE_SECONDS, now, row["id"]))
         if row:
-            await conn.execute("UPDATE jobs SET expires=?,updated=? WHERE id=?", (now + LEASE_SECONDS, now, row["id"]))
+            await conn.execute("UPDATE jobs SET expires=?,updated=?,state=CASE WHEN state='queued' THEN 'claimed' ELSE state END WHERE id=?", (now + LEASE_SECONDS, now, row["id"]))
             row = await (await conn.execute("SELECT * FROM jobs WHERE id=?", (row["id"],))).fetchone()
         await conn.commit()
         # Only the authenticated worker receives the lease capability.
@@ -218,8 +223,11 @@ async def report(job_id, lease, state, message=""):
         if state == "retry":
             state = "failed" if row["attempts"] >= 4 else "queued"
             retry_at = time.time() + min(1800, 30 * 2 ** row["attempts"])
-        await conn.execute("UPDATE jobs SET state=?,message=?,retry_at=?,updated=? WHERE id=?",
-                           (state, message[:1500], retry_at, time.time(), job_id))
+        await conn.execute("UPDATE jobs SET state=?,message=?,retry_at=?,updated=?,worker=?,lease=?,expires=? WHERE id=?",
+                           (state, message[:1500], retry_at, time.time(),
+                            None if state in {'queued', 'failed', 'complete'} else row['worker'],
+                            None if state in {'queued', 'failed', 'complete'} else row['lease'],
+                            None if state in {'queued', 'failed', 'complete'} else row['expires'], job_id))
         await conn.commit()
     finally:
         await conn.close()

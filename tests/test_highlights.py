@@ -134,9 +134,10 @@ def test_offsets_to_pdf_rects_returns_rects(tmp_path, monkeypatch):
     # Redirect cache dir to a temp directory
     monkeypatch.setattr(cfg_module.config, "pdf_cache_dir", tmp_path)
 
-    cache_key = "test_key_abc123"
-    cm_path = tmp_path / f"{cache_key}.charmap.bin"
-    cm_path.write_bytes(charmap)
+    from academic_mcp import text_cache
+    text_cache.put_cached("10.1234/highlight", text, "pdf", [])
+    cache_key = text_cache._cache_key("10.1234/highlight")
+    text_cache.put_charmap(cache_key, text, charmap)
 
     idx = text.find("Hello")
     assert idx != -1
@@ -169,8 +170,10 @@ def test_offsets_to_pdf_rects_merges_line(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cfg_module.config, "pdf_cache_dir", tmp_path)
 
-    cache_key = "merge_test_key"
-    (tmp_path / f"{cache_key}.charmap.bin").write_bytes(charmap)
+    from academic_mcp import text_cache
+    text_cache.put_cached("10.1234/merge", text, "pdf", [])
+    cache_key = text_cache._cache_key("10.1234/merge")
+    text_cache.put_charmap(cache_key, text, charmap)
 
     phrase = "Hello World"
     idx = text.find(phrase)

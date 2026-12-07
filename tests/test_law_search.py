@@ -42,7 +42,7 @@ async def test_venue_resolves_to_source_id_and_subfield_filters(monkeypatch):
                     "primary_topic.subfield.id:3308")
 
 
-async def test_unknown_venue_is_dropped_not_fatal(monkeypatch):
+async def test_unknown_venue_does_not_broaden_search(monkeypatch):
     calls: list[dict] = []
 
     async def fake(client, method, url, params=None, **kw):
@@ -50,8 +50,10 @@ async def test_unknown_venue_is_dropped_not_fatal(monkeypatch):
         return httpx.Response(200, json={"results": []}, request=httpx.Request(method, url))
 
     monkeypatch.setattr(apis, "_request_with_retry", fake)
-    await apis.openalex_search("privacy", venue="No Such Journal")
-    assert "filter" not in calls[1]
+    result = await apis.openalex_search("privacy", venue="No Such Journal")
+    assert result["results"] == []
+    assert result["venue_unresolved"] == "No Such Journal"
+    assert len(calls) == 1
 
 
 # ── CORE law search ──────────────────────────────────────────────────────

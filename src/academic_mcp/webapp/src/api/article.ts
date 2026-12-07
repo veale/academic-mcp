@@ -22,6 +22,8 @@ export interface ArticleMeta {
   content_warnings?: string[]
   rejected_sources?: Array<Record<string, unknown>>
   truncated?: boolean
+  pending?: boolean
+  fetch_job?: { id: string; state: string; elapsed_seconds: number; message: string } | null
 }
 
 export interface ArticleSection {
@@ -41,6 +43,7 @@ export interface ArticleText {
   sections: ArticleSection[]
   section_detection: string
   word_count: number
+  content_hash: string
 }
 
 export interface Rect {
@@ -66,6 +69,7 @@ export interface HighlightChunk {
 
 export interface HighlightsResponse {
   cache_key: string
+  content_hash: string
   chunks: HighlightChunk[]
   page_dimensions: Record<number, [number, number]>
 }

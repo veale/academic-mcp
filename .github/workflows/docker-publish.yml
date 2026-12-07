@@ -21,11 +21,16 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  verify:
+    uses: ./.github/workflows/tests.yml
+    permissions:
+      contents: read
   # ---------------------------------------------------------------------------
   # Per-arch build: pushes the image *by digest only* (no tag) so we can
   # later combine the two digests into a single multi-arch manifest.
   # ---------------------------------------------------------------------------
   build:
+    needs: verify
     strategy:
       fail-fast: false
       matrix:

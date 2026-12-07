@@ -59,6 +59,8 @@ export interface SearchResponse {
   results: SearchResult[]
   query: string
   diagnostics?: SearchDiagnostics | null
+  pending?: boolean
+  fetch_job?: { id: string; state: string; elapsed_seconds: number; message: string } | null
 }
 
 export interface SearchParams {
@@ -74,6 +76,7 @@ export interface SearchParams {
   policy_counts?: boolean
   start_year?: number
   end_year?: number
+  venue?: string
 }
 
 export async function searchPapers(params: SearchParams, signal?: AbortSignal): Promise<SearchResponse> {
@@ -93,6 +96,7 @@ export async function searchPapers(params: SearchParams, signal?: AbortSignal): 
   if (params.domain_hint) qs.set('domain_hint', params.domain_hint)
   if (params.start_year != null) qs.set('start_year', String(params.start_year))
   if (params.end_year != null) qs.set('end_year', String(params.end_year))
+  if (params.venue) qs.set('venue', params.venue)
   return apiFetch<SearchResponse>(`/search?${qs}`, { signal })
 }
 

@@ -88,6 +88,7 @@ class Chunk:
     char_start: int
     char_end: int
     source: str  # "ft_cache" | "abstract"
+    content_hash: str = ""
 
 
 def _read_ft_cache(attachment_key: str) -> str:
@@ -185,6 +186,7 @@ def _section_chunks(
     embedder context window we routinely target (512 tokens).
     """
     text = article.text or ""
+    revision = text_cache.content_hash(text)
     chunks: list[Chunk] = []
     for sec in article.sections or []:
         try:
@@ -214,6 +216,7 @@ def _section_chunks(
                     char_start=start,
                     char_end=end,
                     source="article_section",
+                    content_hash=revision,
                 )
             )
         else:
@@ -229,6 +232,7 @@ def _section_chunks(
                         char_start=actual_start,
                         char_end=actual_end,
                         source="article_section",
+                        content_hash=revision,
                     )
                 )
     return chunks
@@ -267,7 +271,8 @@ def chunk_item(item: dict) -> list[Chunk]:
                 return sec_chunks
         if article is not None and len((article.text or "").strip()) >= 500:
             prefix = f"{header}\n\n" if header else ""
-            return [Chunk(prefix + c.text, c.char_start, c.char_end, "article_text")
+            revision = text_cache.content_hash(article.text)
+            return [Chunk(prefix + c.text, c.char_start, c.char_end, "article_text", revision)
                     for c in _sliding_chunks(article.text)]
 
     # 2. Sliding-windows path: ft-cache full text.
@@ -275,12 +280,14 @@ def chunk_item(item: dict) -> list[Chunk]:
     if ft_text:
         raw_chunks = _sliding_chunks(ft_text)
         prefix = f"{header}\n\n" if header else ""
+        revision = text_cache.content_hash(ft_text)
         return [
             Chunk(
                 text=prefix + c.text,
                 char_start=c.char_start,
                 char_end=c.char_end,
                 source="ft_cache",
+                content_hash=revision,
             )
             for c in raw_chunks
         ]

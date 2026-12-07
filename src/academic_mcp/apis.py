@@ -223,7 +223,8 @@ async def openalex_search(
         if source_id:
             filters.append(f"primary_location.source.id:{source_id}")
         else:
-            logger.info("OpenAlex has no source matching venue %r; not filtering by it", venue)
+            logger.info("OpenAlex has no source matching venue %r; returning no venue-filtered matches", venue)
+            return {"results": [], "meta": {"count": 0}, "venue_unresolved": venue}
     if subfield:
         filters.append(f"primary_topic.subfield.id:{subfield}")
     if filters:

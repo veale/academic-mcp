@@ -56,6 +56,80 @@ async def test_capabilities(client, monkeypatch):
     assert caps["dimensions"] is True and caps["overton"] is False and "reranker" in caps
 
 
+async def test_pending_article_is_not_a_failure_and_later_becomes_available(client, monkeypatch):
+    import asyncio
+    from academic_mcp.core import fetch
+    from academic_mcp.core.types import FetchedArticle
+    monkeypatch.setenv("FETCH_RESPONSE_WAIT_SECONDS", "0.001")
+    release = asyncio.Event()
+
+    async def acquire(*args, **kwargs):
+        await release.wait()
+        return FetchedArticle(doi="10.1234/patient", cache_key="patient", source="web", word_count=500)
+
+    mocked = AsyncMock(side_effect=acquire)
+    monkeypatch.setattr(fetch, "fetch_article", mocked)
+    async with client as c:
+        first = (await c.get("/api/article", params={"doi": "10.1234/patient"})).json()
+        assert first["pending"] and first["error"] is None and first["fetch_job"]["id"]
+        release.set()
+        second = (await c.get("/api/article", params={"doi": "10.1234/patient"})).json()
+        assert not second["pending"] and second["word_count"] == 500
+    assert mocked.await_count == 1
+
+
+async def test_pending_search_is_not_reported_as_empty_results(client, monkeypatch):
+    import asyncio
+    from academic_mcp.core import search
+    monkeypatch.setenv("SEARCH_RESPONSE_WAIT_SECONDS", "0.001")
+    release = asyncio.Event()
+
+    async def collect(**kwargs):
+        await release.wait()
+        return [_hit("Late but relevant", "10.1234/late")]
+
+    mocked = AsyncMock(side_effect=collect)
+    monkeypatch.setattr(search, "search_papers", mocked)
+    monkeypatch.setattr(config, "overton_api_key", "")
+    async with client as c:
+        first = (await c.get("/api/search", params={"q": "comprehensive research"})).json()
+        assert first["pending"] and first["fetch_job"]["id"]
+        release.set()
+        second = (await c.get("/api/search", params={"q": "comprehensive research"})).json()
+        assert not second["pending"] and second["results"][0]["doi"] == "10.1234/late"
+    assert mocked.await_count == 1
+
+
+async def test_html_response_sandboxes_original_publisher_code(client, tmp_path, monkeypatch):
+    from academic_mcp import text_cache
+    monkeypatch.setattr(text_cache.config, "pdf_cache_dir", tmp_path)
+    html = tmp_path / "publisher.html"
+    html.write_text("<article>Article</article><script>window.injected=true</script>")
+    text_cache.put_cached("10.1234/html", "Article", "browser", [], html_path=str(html))
+    async with client as c:
+        response = await c.get("/api/article/html", params={"cache_key": text_cache._cache_key("10.1234/html")})
+    assert response.status_code == 200
+    assert response.headers["content-security-policy"].startswith("sandbox;")
+    assert "allow-scripts" not in response.headers["content-security-policy"]
+    assert response.headers["x-content-type-options"] == "nosniff"
+
+
+async def test_tool_contract_and_acquisition_routes_are_authenticated(client, monkeypatch):
+    from academic_mcp import browser_acquisition
+    monkeypatch.setattr(browser_acquisition, "status", AsyncMock(return_value={"jobs": [], "counts": {}}))
+    monkeypatch.setattr(browser_acquisition, "control", AsyncMock(return_value={"state": "deferred"}))
+    async with client as c:
+        schema = (await c.get("/api/tool-contract")).json()
+        assert len(schema["sha256"]) == 64
+        assert any(t["name"] == "fetch_fulltext" for t in schema["tools"])
+        assert (await c.get("/api/acquisition")).json()["jobs"] == []
+        response = await c.post("/api/acquisition/test", json={"action": "defer"})
+        assert response.json()["state"] == "deferred"
+        c.cookies.clear()
+        assert (await c.get("/api/tool-contract")).status_code == 401
+        assert (await c.post("/api/acquisition/test", json={"action": "defer"})).status_code == 401
+
+
 async def test_search_splits_caps_and_reports_diagnostics(client, monkeypatch):
     from academic_mcp.core import search as core_search
 

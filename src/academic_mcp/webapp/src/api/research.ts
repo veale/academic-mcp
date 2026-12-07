@@ -16,6 +16,25 @@ export interface Capabilities {
 
 export const fetchCapabilities = () => apiFetch<Capabilities>('/capabilities')
 
+export interface AcquisitionJob {
+  id: string
+  doi: string | null
+  url: string
+  state: string
+  worker: string | null
+  age_seconds: number
+  message: string
+}
+export interface AcquisitionStatus {
+  counts: Record<string, number>
+  jobs: AcquisitionJob[]
+  blocked_by: AcquisitionJob[]
+  message: string
+}
+export const fetchAcquisition = () => apiFetch<AcquisitionStatus>('/acquisition')
+export const controlAcquisition = (id: string, action: 'defer' | 'resume' | 'cancel') =>
+  apiFetch<AcquisitionJob>(`/acquisition/${encodeURIComponent(id)}`, { method: 'POST', body: JSON.stringify({ action }) })
+
 // ── Dimensions full text ────────────────────────────────────────────────
 
 export interface FulltextParams {

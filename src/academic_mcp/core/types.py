@@ -130,6 +130,9 @@ class SemanticHit(BaseModel):
     chunk_idx: int | None = None
     chunk_count: int | None = None
     snippet: str | None = None
+    content_hash: str | None = None
+    passage_id: str | None = None
+    offsets_valid: bool = False
 
 
 # ---------------------------------------------------------------------------

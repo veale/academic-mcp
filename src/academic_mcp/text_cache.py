@@ -21,6 +21,8 @@ import json
 import logging
 import os
 import time
+import tempfile
+import re
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -46,6 +48,26 @@ def _normalize_doi(doi: str) -> str:
 def _cache_key(doi: str) -> str:
     """Return SHA-256 hex digest of the normalised DOI."""
     return hashlib.sha256(_normalize_doi(doi).encode()).hexdigest()
+
+
+def content_hash(text: str) -> str:
+    """Revision identifier shared by passages, indexes and PDF character maps."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def atomic_write(path: Path, data: bytes) -> None:
+    """Publish a complete file, retaining the previous version on failure."""
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as out:
+            temporary = Path(out.name)
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def _cache_path(doi: str) -> Path:
@@ -100,6 +122,10 @@ class CachedArticle:
     )
     pdf_path: Optional[str] = None
     html_path: Optional[str] = None
+
+    @property
+    def content_hash(self) -> str:
+        return content_hash(self.text)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -169,14 +195,8 @@ def put_cached(
         html_path=html_path,
     )
     path = _cache_path(doi)
-    try:
-        path.write_text(
-            json.dumps(article.to_dict(), ensure_ascii=False, indent=None),
-            encoding="utf-8",
-        )
-        logger.debug("Cached article for %s → %s", doi, path.name)
-    except Exception as exc:
-        logger.warning("Failed to write article cache for %s: %s", doi, exc)
+    atomic_write(path, json.dumps(article.to_dict(), ensure_ascii=False).encode("utf-8"))
+    logger.debug("Cached article for %s → %s", doi, path.name)
     return article
 
 
@@ -184,7 +204,7 @@ def delete_cached(doi: str) -> bool:
     """Remove the cached article (and its charmap) for *doi*. Returns True if removed."""
     key = _cache_key(doi)
     removed = False
-    for path in (_cache_path(doi), charmap_path(key), config.pdf_cache_dir / f"{key}.paths.json"):
+    for path in (_cache_path(doi), charmap_path(key), charmap_path(key).with_suffix(".json"), config.pdf_cache_dir / f"{key}.paths.json"):
         try:
             path.unlink()
             removed = removed or path.suffix == ".json"
@@ -204,8 +224,24 @@ def charmap_path(cache_key: str) -> Path:
     return config.pdf_cache_dir / f"{cache_key}.charmap.bin"
 
 
+def put_charmap(cache_key: str, text: str, data: bytes, pdf_path: str | Path | None = None) -> None:
+    """Publish a map and the revision it describes; readers reject mixed revisions."""
+    if len(data) != len(text) * 18:
+        raise ValueError("Character map length does not match article text")
+    path = charmap_path(cache_key)
+    stat = Path(pdf_path).stat() if pdf_path else None
+    atomic_write(path, data)
+    atomic_write(path.with_suffix(".json"), json.dumps({
+        "content_hash": content_hash(text), "map_hash": hashlib.sha256(data).hexdigest(),
+        "pdf_size": stat.st_size if stat else None,
+        "pdf_mtime_ns": stat.st_mtime_ns if stat else None,
+    }).encode("utf-8"))
+
+
 def load_by_cache_key(cache_key: str) -> Optional[CachedArticle]:
     """Return the cached article for a raw SHA-256 *cache_key*, or ``None``."""
+    if not re.fullmatch(r"[0-9a-f]{64}", cache_key):
+        return None
     path = config.pdf_cache_dir / f"{cache_key}.article.json"
     if not path.exists():
         return None
@@ -235,12 +271,7 @@ def update_paths(
     if html_path is not None:
         art.html_path = html_path
     path = config.pdf_cache_dir / f"{cache_key}.article.json"
-    try:
-        path.write_text(
-            json.dumps(art.to_dict(), ensure_ascii=False), encoding="utf-8"
-        )
-    except Exception as exc:
-        logger.warning("Failed to update paths for %s: %s", cache_key, exc)
+    atomic_write(path, json.dumps(art.to_dict(), ensure_ascii=False).encode("utf-8"))
     # Lazy migration: remove the legacy sidecar if it exists
     sidecar = config.pdf_cache_dir / f"{cache_key}.paths.json"
     sidecar.unlink(missing_ok=True)

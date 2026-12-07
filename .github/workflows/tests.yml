@@ -1,14 +1,13 @@
 name: Tests
 
-# Runs the pytest suite on every push and PR. The Docker publish workflow
-# builds the image but never exercises the code; this guards the golden
-# extraction tests and the search / index logic against regressions.
+# Reusable release checks, also run on pushes and pull requests.
 
 on:
   push:
     branches: ["main"]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 jobs:
   pytest:
@@ -31,3 +30,22 @@ jobs:
 
       - name: Run tests
         run: uv run pytest -q
+
+      - name: Check published tool contract
+        run: uv run python -m academic_mcp.tool_contract --check
+
+  frontend:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: src/academic_mcp/webapp
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: src/academic_mcp/webapp/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build

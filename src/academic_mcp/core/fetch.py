@@ -9,6 +9,7 @@ Contains:
 from __future__ import annotations
 
 import asyncio
+import weakref
 import contextvars
 import hashlib
 import logging
@@ -46,16 +47,18 @@ logger = logging.getLogger(__name__)
 # The lock ensures that if two calls request the same uncached DOI
 # simultaneously, the second waits for the first to finish fetching
 # and then reads from cache.
-_doi_locks: dict[str, asyncio.Lock] = {}
+_doi_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 _doi_locks_lock = asyncio.Lock()  # protects the dict itself
 
 
 async def _get_doi_lock(doi: str) -> asyncio.Lock:
     """Get or create an async lock for a specific DOI."""
     async with _doi_locks_lock:
-        if doi not in _doi_locks:
-            _doi_locks[doi] = asyncio.Lock()
-        return _doi_locks[doi]
+        lock = _doi_locks.get(doi)
+        if lock is None:
+            lock = asyncio.Lock()
+            _doi_locks[doi] = lock
+        return lock
 
 
 # ---------------------------------------------------------------------------
@@ -828,7 +831,7 @@ def _cached_article_result(
         sections=list(cached.sections or []),
         section_detection=str(cached.section_detection or "unknown"),
         word_count=int(cached.word_count or 0),
-        metadata=dict(cached.metadata or {}),
+        metadata={**dict(cached.metadata or {}), "content_hash": text_cache.content_hash(cached.text)},
         error=error,
         truncated=truncated,
         pdf_path=pdf_path or (_c_pdf if isinstance(_c_pdf, str) else None),
@@ -1181,14 +1184,13 @@ async def _cache_pdf_and_return(
     # Build and persist the charmap for PDF highlight positioning.
     # Only built for file-backed PDFs; bytes sources (tests, ad-hoc) are skipped.
     # Always rebuilt in sync with .article.json to keep them consistent.
-    if isinstance(pdf_source, Path) and not config.use_pymupdf4llm:
+    if isinstance(pdf_source, Path):
         ck = text_cache._cache_key(doi)
-        cm_path = text_cache.charmap_path(ck)
         try:
             charmap_bytes = result.get("_charmap")
             if charmap_bytes is None:
                 raise ValueError("charmap unavailable")
-            cm_path.write_bytes(charmap_bytes)
+            text_cache.put_charmap(ck, raw_text, charmap_bytes, pdf_source)
         except Exception as exc:
             logger.debug("Charmap build failed for %s: %s", doi, exc)
 
@@ -1962,19 +1964,14 @@ async def _fetch_article(
 
     if doi.startswith("isbn:"):
         _lock = await _get_doi_lock(doi)
-        try:
-            async with _lock:
-                _c = text_cache.get_cached(doi) if not fallback_file else None
-                if _c is not None:
-                    return _apply_mode_filter(_c, mode, section_name, range_start, range_end)
-                return await _fetch_by_isbn(
-                    doi[5:], mode, section_name, range_start, range_end, pages_str, use_proxy,
-                    only_md5=fallback_file,
-                )
-        finally:
-            async with _doi_locks_lock:
-                if doi in _doi_locks and not _doi_locks[doi].locked():
-                    del _doi_locks[doi]
+        async with _lock:
+            _c = text_cache.get_cached(doi) if not fallback_file else None
+            if _c is not None:
+                return _apply_mode_filter(_c, mode, section_name, range_start, range_end)
+            return await _fetch_by_isbn(
+                doi[5:], mode, section_name, range_start, range_end, pages_str, use_proxy,
+                only_md5=fallback_file,
+            )
 
     # Reject force_html early if the stealth browser is not available
     if force_html and not config.use_stealth_browser:
@@ -1987,823 +1984,817 @@ async def _fetch_article(
     # Acquire per-DOI lock before fetching to prevent duplicate work
     lock = await _get_doi_lock(doi)
     result: FetchedArticle | None = None
-    try:
-        async with lock:
-            # Double-check cache after acquiring lock — another concurrent call
-            # may have fetched and cached this DOI while we were waiting.
-            # Skip this for force_html — the caller explicitly wants a fresh scrape.
-            cached_article = text_cache.get_cached(doi) if not force_html else None
-            if cached_article:
-                logger.debug("Article cache hit after lock for %s", doi)
-                result = _apply_mode_filter(
-                    cached_article, mode, section_name, range_start, range_end
+    async with lock:
+        # Double-check cache after acquiring lock — another concurrent call
+        # may have fetched and cached this DOI while we were waiting.
+        # Skip this for force_html — the caller explicitly wants a fresh scrape.
+        cached_article = text_cache.get_cached(doi) if not force_html else None
+        if cached_article:
+            logger.debug("Article cache hit after lock for %s", doi)
+            result = _apply_mode_filter(
+                cached_article, mode, section_name, range_start, range_end
+            )
+        else:
+            # ── Step 0: Check Zotero FIRST ──────────────────────────────────
+            # source='html' explicitly asks for the publisher page, so the
+            # library copy is not consulted (it may be what is being replaced).
+            zot_result = None
+            if zotero_key:
+                zot_result = await zotero.get_paper_from_zotero_by_key(zotero_key)
+            elif not force_html:
+                zot_result = await zotero.get_paper_from_zotero(doi)
+                # Preprints are often saved without a DOI; match the SSRN
+                # abstract id or arXiv id in the item's URL instead.
+                if (
+                    not (zot_result or {}).get("found")
+                    and doi.lower().startswith(("10.2139/ssrn.", "10.48550/arxiv."))
+                ):
+                    try:
+                        _alt = await zotero_sqlite.search_by_url(doi)
+                        if _alt is not None:
+                            logger.info("%s matches Zotero item %s by URL", doi, _alt.key)
+                            zot_result = await zotero.get_paper_from_zotero_by_key(_alt.key)
+                    except Exception as exc:
+                        logger.debug("Zotero preprint URL match failed for %s: %s", doi, exc)
+            if zot_result and zot_result.get("found"):
+                _ctx_now = _current_ctx()
+                _set_expected(_zotero_expected(zot_result))
+                # An attachment this server auto-imported is a web download
+                # like any other; the user's own attachments are trusted.
+                _ctx_now.zotero_untrusted = "auto-imported" in (zot_result.get("tags") or [])
+                if _ctx_now.zotero_untrusted and _is_real_doi(doi):
+                    _set_expected({"titles": await _published_titles(doi)})
+                _zot_pdf = zot_result.get("pdf_path")
+                _zot_pdf_str = str(_zot_pdf) if _zot_pdf else None
+                _zot_meta = {
+                    "zotero_key": zot_result.get("item_key") or zotero_key or "",
+                    "attachment_key": zot_result.get("attachment_key") or "",
+                    "library": zot_result.get("libraryName") or "",
+                }
+                _zot_meta.update({k: v for k, v in _zotero_expected(zot_result).items() if v})
+                # Zotero's own index stops after a configured number of
+                # pages; the attachment itself is complete.
+                _use_pdf = bool(
+                    _zot_pdf_str and Path(_zot_pdf_str).exists()
+                    and (pages_str or not zot_result.get("text") or zot_result.get("truncated")
+                         or any(w.startswith(_OCR_CANDIDATE_WARNINGS) for w in
+                                identity.assess_content(zot_result.get("text") or "")))
                 )
-            else:
-                # ── Step 0: Check Zotero FIRST ──────────────────────────────────
-                # source='html' explicitly asks for the publisher page, so the
-                # library copy is not consulted (it may be what is being replaced).
-                zot_result = None
-                if zotero_key:
-                    zot_result = await zotero.get_paper_from_zotero_by_key(zotero_key)
-                elif not force_html:
-                    zot_result = await zotero.get_paper_from_zotero(doi)
-                    # Preprints are often saved without a DOI; match the SSRN
-                    # abstract id or arXiv id in the item's URL instead.
-                    if (
-                        not (zot_result or {}).get("found")
-                        and doi.lower().startswith(("10.2139/ssrn.", "10.48550/arxiv."))
-                    ):
-                        try:
-                            _alt = await zotero_sqlite.search_by_url(doi)
-                            if _alt is not None:
-                                logger.info("%s matches Zotero item %s by URL", doi, _alt.key)
-                                zot_result = await zotero.get_paper_from_zotero_by_key(_alt.key)
-                        except Exception as exc:
-                            logger.debug("Zotero preprint URL match failed for %s: %s", doi, exc)
-                if zot_result and zot_result.get("found"):
-                    _ctx_now = _current_ctx()
-                    _set_expected(_zotero_expected(zot_result))
-                    # An attachment this server auto-imported is a web download
-                    # like any other; the user's own attachments are trusted.
-                    _ctx_now.zotero_untrusted = "auto-imported" in (zot_result.get("tags") or [])
-                    if _ctx_now.zotero_untrusted and _is_real_doi(doi):
-                        _set_expected({"titles": await _published_titles(doi)})
-                    _zot_pdf = zot_result.get("pdf_path")
-                    _zot_pdf_str = str(_zot_pdf) if _zot_pdf else None
-                    _zot_meta = {
-                        "zotero_key": zot_result.get("item_key") or zotero_key or "",
-                        "attachment_key": zot_result.get("attachment_key") or "",
-                        "library": zot_result.get("libraryName") or "",
-                    }
-                    _zot_meta.update({k: v for k, v in _zotero_expected(zot_result).items() if v})
-                    # Zotero's own index stops after a configured number of
-                    # pages; the attachment itself is complete.
-                    _use_pdf = bool(
-                        _zot_pdf_str and Path(_zot_pdf_str).exists()
-                        and (pages_str or not zot_result.get("text") or zot_result.get("truncated")
-                             or any(w.startswith(_OCR_CANDIDATE_WARNINGS) for w in
-                                    identity.assess_content(zot_result.get("text") or "")))
+                if zot_result.get("text") and not _use_pdf:
+                    raw_text = zot_result["text"]
+                    cached_article = _accept_text(
+                        doi, raw_text, zot_result["source"],
+                        sections=content_extractor.detect_sections_from_text(raw_text),
+                        section_detection="text_heuristic",
+                        metadata=_zot_meta,
+                        pdf_path=_zot_pdf_str,
                     )
-                    if zot_result.get("text") and not _use_pdf:
-                        raw_text = zot_result["text"]
-                        cached_article = _accept_text(
-                            doi, raw_text, zot_result["source"],
-                            sections=content_extractor.detect_sections_from_text(raw_text),
-                            section_detection="text_heuristic",
-                            metadata=_zot_meta,
-                            pdf_path=_zot_pdf_str,
+                    if cached_article is not None:
+                        result = _apply_mode_filter(
+                            cached_article, mode, section_name, range_start, range_end
                         )
-                        if cached_article is not None:
-                            result = _apply_mode_filter(
-                                cached_article, mode, section_name, range_start, range_end
-                            )
-                            if _zot_pdf_str:
-                                result.pdf_path = result.pdf_path or _zot_pdf_str
+                        if _zot_pdf_str:
+                            result.pdf_path = result.pdf_path or _zot_pdf_str
 
-                    # Got PDF path from Zotero — extract text from disk
-                    elif _zot_pdf_str:
+                # Got PDF path from Zotero — extract text from disk
+                elif _zot_pdf_str:
+                    result = await _cache_pdf_and_return(
+                        zot_result["pdf_path"], doi, zot_result["source"],
+                        pages_str, mode, section_name, range_start, range_end,
+                    )
+                    if result is not None and not pages_str:
+                        _c = text_cache.get_cached(doi)
+                        if _c is not None:
+                            _c.metadata.update({k: v for k, v in _zot_meta.items() if v})
+                            text_cache.put_cached(
+                                _c.doi, _c.text, _c.source, sections=_c.sections,
+                                section_detection=_c.section_detection,
+                                word_count=_c.word_count, metadata=_c.metadata,
+                                pdf_path=_c.pdf_path, html_path=_c.html_path,
+                            )
+                            result.metadata = dict(_c.metadata)
+                # Later web tiers are judged as web sources again.
+                _ctx_now.zotero_untrusted = False
+
+            # For Zotero-only (no real DOI), the rest of the pipeline has
+            # nothing to work with unless the Zotero item has a `url` field.
+            # Check for that first; if found, promote it so the URL tier
+            # (below) can handle it.
+            if result is None and zotero_key and doi.startswith("zotero:"):
+                if url is None:
+                    # Try to read the `url` field from the Zotero item.
+                    try:
+                        _zot_item = await zotero_sqlite.search_by_key(zotero_key)
+                        if _zot_item and (_zot_item.url or "").strip():
+                            url = _zot_item.url.strip()
+                            _url_hash2 = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+                            doi = f"url:{_url_hash2}"
+                            logger.info(
+                                "zotero_key %s has no usable attachment but has url=%s; "
+                                "delegating to URL tier.",
+                                zotero_key, url,
+                            )
+                    except Exception as _e:
+                        logger.debug("Failed to look up Zotero url for %s: %s", zotero_key, _e)
+
+                if result is None and url is None:
+                    zot_source = (zot_result or {}).get("source") or ""
+                    meta = (zot_result or {}).get("metadata") or {}
+                    title = meta.get("title") or "(untitled)"
+                    _rej = _current_ctx().rejections
+                    if not zot_result or not zot_result.get("found"):
+                        _msg = (
+                            f"unknown_reference: Zotero item {zotero_key} was not found in any "
+                            "synced library. Check the key with search_zotero."
+                        )
+                    elif _rej:
+                        _msg = (
+                            f"identity_mismatch: the attachment of Zotero item {zotero_key} "
+                            f"('{title}') contains a different work ('{_rej[-1].get('found_title') or 'unknown'}'). "
+                            "It was added by this server's auto-import and was not used. "
+                            "Replace the attachment in Zotero, then retry."
+                        )
+                    elif zot_source.endswith("metadata_only") or not zot_source:
+                        _msg = (
+                            f"item_found_no_attachment: Zotero item {zotero_key} ('{title}') "
+                            "has no PDF attachment, and has no DOI or URL to fetch it from. "
+                            "Attach the PDF in Zotero, then retry."
+                        )
+                    else:
+                        _msg = (
+                            f"attachment_unreadable: Zotero item {zotero_key} ('{title}') has an "
+                            f"attachment (source: {zot_source}) but no text could be extracted from it."
+                        )
+                    return FetchedArticle(doi=doi, text=_msg, error=_msg)
+
+            if result is None:
+                # ── Tier 0.5: URL-driven fetch ──────────────────────────────────
+                # Fires when a URL is available (passed in directly, or promoted
+                # from the Zotero item's url field above).  Runs before the
+                # DOI-based tiers; those tiers are no-ops for synthetic url:* keys.
+                if url:
+                    logger.info("Trying URL tier for %s", url)
+                    from urllib.parse import urlparse as _urlparse
+                    _parsed = _urlparse(url)
+                    _url_path_lower = (_parsed.path or "").lower()
+                    _url_pdf_path: "Path | None" = None
+                    _url_pdf_source = "url_direct_pdf"
+
+                    # HeinOnline article pages: signed in by IP through the
+                    # institutional proxy; the PDF sits behind two redirect
+                    # pages that heinonline.py follows.
+                    from .. import heinonline as _hein
+                    _hein_handled = _hein.is_hein_url(url) and _hein.available()
+                    if _hein_handled:
+                        result, _url_pdf_path = await _hein_url_tier(
+                            url, doi, pages_str, mode, section_name, range_start, range_end,
+                        )
+                        if _url_pdf_path:
+                            _url_pdf_source = "heinonline"
+                    from .. import proquest as _pq
+                    if not _hein_handled and _pq.is_proquest_url(url) and _pq.available():
+                        # ProQuest docview pages: signed in by IP through the
+                        # proxy; the PDF is behind a signed media URL.
+                        _hein_handled = True
+                        result, _url_pdf_path = await _proquest_url_tier(
+                            url, doi, pages_str, mode, section_name, range_start, range_end,
+                        )
+                        if _url_pdf_path:
+                            _url_pdf_source = "proquest"
+
+                    # Fast path: URL ends in .pdf — try direct download first.
+                    if not _hein_handled and not _url_pdf_path and _url_path_lower.endswith(".pdf"):
+                        try:
+                            _url_pdf_path = await pdf_fetcher.fetch_direct(url)
+                        except Exception as _ue:
+                            logger.info("URL tier: direct PDF fetch failed for %s: %s", url, _ue)
+
+                    # Content-Type probe: some URLs serve PDFs without .pdf extension.
+                    if not _hein_handled and not _url_pdf_path and not _url_path_lower.endswith(".pdf"):
+                        try:
+                            async with httpx.AsyncClient(follow_redirects=True, timeout=15.0) as _hc:
+                                _head = await _hc.head(url)
+                                _ctype = (_head.headers.get("content-type") or "").lower()
+                                if "application/pdf" in _ctype:
+                                    _url_pdf_path = await pdf_fetcher.fetch_direct(url)
+                        except Exception as _ue2:
+                            logger.debug("URL tier: HEAD probe failed for %s: %s", url, _ue2)
+
+                    if not _hein_handled and not _url_pdf_path and use_proxy:
+                        _url_pdf_path = await pdf_fetcher.fetch_proxied(url)
+
+                    if result is None and _url_pdf_path:
                         result = await _cache_pdf_and_return(
-                            zot_result["pdf_path"], doi, zot_result["source"],
+                            _url_pdf_path, doi, _url_pdf_source,
                             pages_str, mode, section_name, range_start, range_end,
                         )
-                        if result is not None and not pages_str:
-                            _c = text_cache.get_cached(doi)
-                            if _c is not None:
-                                _c.metadata.update({k: v for k, v in _zot_meta.items() if v})
-                                text_cache.put_cached(
-                                    _c.doi, _c.text, _c.source, sections=_c.sections,
-                                    section_detection=_c.section_detection,
-                                    word_count=_c.word_count, metadata=_c.metadata,
-                                    pdf_path=_c.pdf_path, html_path=_c.html_path,
-                                )
-                                result.metadata = dict(_c.metadata)
-                    # Later web tiers are judged as web sources again.
-                    _ctx_now.zotero_untrusted = False
 
-                # For Zotero-only (no real DOI), the rest of the pipeline has
-                # nothing to work with unless the Zotero item has a `url` field.
-                # Check for that first; if found, promote it so the URL tier
-                # (below) can handle it.
-                if result is None and zotero_key and doi.startswith("zotero:"):
-                    if url is None:
-                        # Try to read the `url` field from the Zotero item.
+                    # Landing-page path: stealth browser + trafilatura pipeline.
+                    if result is None and not _hein_handled and config.use_stealth_browser:
                         try:
-                            _zot_item = await zotero_sqlite.search_by_key(zotero_key)
-                            if _zot_item and (_zot_item.url or "").strip():
-                                url = _zot_item.url.strip()
-                                _url_hash2 = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
-                                doi = f"url:{_url_hash2}"
-                                logger.info(
-                                    "zotero_key %s has no usable attachment but has url=%s; "
-                                    "delegating to URL tier.",
-                                    zotero_key, url,
-                                )
-                        except Exception as _e:
-                            logger.debug("Failed to look up Zotero url for %s: %s", zotero_key, _e)
+                            _lp = await _extract_from_landing_page(url, use_proxy)
+                            if _lp:
+                                if _lp["pdf_path"]:
+                                    result = await _cache_pdf_and_return(
+                                        _lp["pdf_path"], doi, _lp["source"],
+                                        pages_str, mode, section_name, range_start, range_end,
+                                    )
+                                elif _lp["text"]:
+                                    _raw = _lp["text"]
+                                    _cached_lp = _accept_text(
+                                        doi, _raw, _lp["source"],
+                                        sections=_lp["sections"],
+                                        section_detection=_lp["section_detection"],
+                                        word_count=_lp["word_count"],
+                                        metadata={"url": url},
+                                        page_title=_lp.get("page_title", ""),
+                                        page_doi=_lp.get("page_doi", ""),
+                                    )
+                                    if _cached_lp is not None:
+                                        result = _apply_mode_filter(
+                                            _cached_lp, mode, section_name, range_start, range_end
+                                        )
+                        except Exception as _ue3:
+                            logger.info("URL tier: landing-page extraction failed for %s: %s", url, _ue3)
 
-                    if result is None and url is None:
-                        zot_source = (zot_result or {}).get("source") or ""
-                        meta = (zot_result or {}).get("metadata") or {}
-                        title = meta.get("title") or "(untitled)"
-                        _rej = _current_ctx().rejections
-                        if not zot_result or not zot_result.get("found"):
-                            _msg = (
-                                f"unknown_reference: Zotero item {zotero_key} was not found in any "
-                                "synced library. Check the key with search_zotero."
-                            )
-                        elif _rej:
-                            _msg = (
-                                f"identity_mismatch: the attachment of Zotero item {zotero_key} "
-                                f"('{title}') contains a different work ('{_rej[-1].get('found_title') or 'unknown'}'). "
-                                "It was added by this server's auto-import and was not used. "
-                                "Replace the attachment in Zotero, then retry."
-                            )
-                        elif zot_source.endswith("metadata_only") or not zot_source:
-                            _msg = (
-                                f"item_found_no_attachment: Zotero item {zotero_key} ('{title}') "
-                                "has no PDF attachment, and has no DOI or URL to fetch it from. "
-                                "Attach the PDF in Zotero, then retry."
-                            )
-                        else:
-                            _msg = (
-                                f"attachment_unreadable: Zotero item {zotero_key} ('{title}') has an "
-                                f"attachment (source: {zot_source}) but no text could be extracted from it."
-                            )
+                    # If URL tier succeeded and doi is synthetic, return now.
+                    # If URL tier failed and doi is synthetic (url:*), bail out early
+                    # — there are no DOI-based tiers that can help.
+                    if doi.startswith("url:") and result is None:
+                        _msg = (
+                            f"Could not retrieve content from URL: {url}\n\n"
+                            "Tried: direct PDF download"
+                            + (", stealth browser + HTML extraction" if config.use_stealth_browser else "")
+                            + ".\n"
+                            "Check that the URL is publicly accessible, or save the "
+                            "document to Zotero and retry with zotero_key."
+                        )
                         return FetchedArticle(doi=doi, text=_msg, error=_msg)
 
-                if result is None:
-                    # ── Tier 0.5: URL-driven fetch ──────────────────────────────────
-                    # Fires when a URL is available (passed in directly, or promoted
-                    # from the Zotero item's url field above).  Runs before the
-                    # DOI-based tiers; those tiers are no-ops for synthetic url:* keys.
-                    if url:
-                        logger.info("Trying URL tier for %s", url)
-                        from urllib.parse import urlparse as _urlparse
-                        _parsed = _urlparse(url)
-                        _url_path_lower = (_parsed.path or "").lower()
-                        _url_pdf_path: "Path | None" = None
-                        _url_pdf_source = "url_direct_pdf"
+                # ── Step 0b: SSRN DOI remapping ─────────────────────────────────
+                # For SSRN preprints, try to find the published version's DOI and
+                # any OA PDF URLs before doing any network fetching.  We skip this
+                # when re-entering the pipeline via a remap (to avoid recursion).
+                _ssrn_remap: dict | None = None
+                _primo_matches: list[dict] = []
+                _published_note = ""
+                if doi.startswith("10.2139/ssrn.") and not _original_ssrn_doi:
+                    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as _c:
+                        _ssrn_remap = await apis.resolve_ssrn_doi(doi, _c)
+                    _set_expected({"title": (_ssrn_remap or {}).get("title")})
 
-                        # HeinOnline article pages: signed in by IP through the
-                        # institutional proxy; the PDF sits behind two redirect
-                        # pages that heinonline.py follows.
-                        from .. import heinonline as _hein
-                        _hein_handled = _hein.is_hein_url(url) and _hein.available()
-                        if _hein_handled:
-                            result, _url_pdf_path = await _hein_url_tier(
-                                url, doi, pages_str, mode, section_name, range_start, range_end,
-                            )
-                            if _url_pdf_path:
-                                _url_pdf_source = "heinonline"
-                        from .. import proquest as _pq
-                        if not _hein_handled and _pq.is_proquest_url(url) and _pq.available():
-                            # ProQuest docview pages: signed in by IP through the
-                            # proxy; the PDF is behind a signed media URL.
-                            _hein_handled = True
-                            result, _url_pdf_path = await _proquest_url_tier(
-                                url, doi, pages_str, mode, section_name, range_start, range_end,
-                            )
-                            if _url_pdf_path:
-                                _url_pdf_source = "proquest"
-
-                        # Fast path: URL ends in .pdf — try direct download first.
-                        if not _hein_handled and not _url_pdf_path and _url_path_lower.endswith(".pdf"):
-                            try:
-                                _url_pdf_path = await pdf_fetcher.fetch_direct(url)
-                            except Exception as _ue:
-                                logger.info("URL tier: direct PDF fetch failed for %s: %s", url, _ue)
-
-                        # Content-Type probe: some URLs serve PDFs without .pdf extension.
-                        if not _hein_handled and not _url_pdf_path and not _url_path_lower.endswith(".pdf"):
-                            try:
-                                async with httpx.AsyncClient(follow_redirects=True, timeout=15.0) as _hc:
-                                    _head = await _hc.head(url)
-                                    _ctype = (_head.headers.get("content-type") or "").lower()
-                                    if "application/pdf" in _ctype:
-                                        _url_pdf_path = await pdf_fetcher.fetch_direct(url)
-                            except Exception as _ue2:
-                                logger.debug("URL tier: HEAD probe failed for %s: %s", url, _ue2)
-
-                        if not _hein_handled and not _url_pdf_path and use_proxy:
-                            _url_pdf_path = await pdf_fetcher.fetch_proxied(url)
-
-                        if result is None and _url_pdf_path:
+                    # Try OA PDF URLs discovered by remap
+                    for _oa_url in (_ssrn_remap or {}).get("oa_pdf_urls", []):
+                        _oa_path = await pdf_fetcher.fetch_direct(_oa_url)
+                        if _oa_path:
                             result = await _cache_pdf_and_return(
-                                _url_pdf_path, doi, _url_pdf_source,
+                                _oa_path, doi, "ssrn_remap_oa",
                                 pages_str, mode, section_name, range_start, range_end,
                             )
+                            if result:
+                                break
 
-                        # Landing-page path: stealth browser + trafilatura pipeline.
-                        if result is None and not _hein_handled and config.use_stealth_browser:
-                            try:
-                                _lp = await _extract_from_landing_page(url, use_proxy)
-                                if _lp:
-                                    if _lp["pdf_path"]:
-                                        result = await _cache_pdf_and_return(
-                                            _lp["pdf_path"], doi, _lp["source"],
-                                            pages_str, mode, section_name, range_start, range_end,
-                                        )
-                                    elif _lp["text"]:
-                                        _raw = _lp["text"]
-                                        _cached_lp = _accept_text(
-                                            doi, _raw, _lp["source"],
-                                            sections=_lp["sections"],
-                                            section_detection=_lp["section_detection"],
-                                            word_count=_lp["word_count"],
-                                            metadata={"url": url},
-                                            page_title=_lp.get("page_title", ""),
-                                            page_doi=_lp.get("page_doi", ""),
-                                        )
-                                        if _cached_lp is not None:
-                                            result = _apply_mode_filter(
-                                                _cached_lp, mode, section_name, range_start, range_end
-                                            )
-                            except Exception as _ue3:
-                                logger.info("URL tier: landing-page extraction failed for %s: %s", url, _ue3)
+                    # If a published DOI was found, re-enter pipeline with it
+                    if result is None and (_ssrn_remap or {}).get("published_doi") and await _same_work(
+                        (_ssrn_remap or {}).get("title"), _ssrn_remap["published_doi"]
+                    ):
+                        _pub_doi = _ssrn_remap["published_doi"]
+                        logger.info("SSRN %s → published %s", doi, _pub_doi)
+                        result = await fetch_article(
+                            _ArticleId(doi=_pub_doi),
+                            mode=mode, section=section_name,
+                            range_start=range_start, range_end=range_end,
+                            use_proxy=use_proxy, pages=pages_str, source=source,
+                            _original_ssrn_doi=doi,
+                        )
 
-                        # If URL tier succeeded and doi is synthetic, return now.
-                        # If URL tier failed and doi is synthetic (url:*), bail out early
-                        # — there are no DOI-based tiers that can help.
-                        if doi.startswith("url:") and result is None:
-                            _msg = (
-                                f"Could not retrieve content from URL: {url}\n\n"
-                                "Tried: direct PDF download"
-                                + (", stealth browser + HTML extraction" if config.use_stealth_browser else "")
-                                + ".\n"
-                                "Check that the URL is publicly accessible, or save the "
-                                "document to Zotero and retry with zotero_key."
-                            )
-                            return FetchedArticle(doi=doi, text=_msg, error=_msg)
-
-                    # ── Step 0b: SSRN DOI remapping ─────────────────────────────────
-                    # For SSRN preprints, try to find the published version's DOI and
-                    # any OA PDF URLs before doing any network fetching.  We skip this
-                    # when re-entering the pipeline via a remap (to avoid recursion).
-                    _ssrn_remap: dict | None = None
-                    _primo_matches: list[dict] = []
-                    _published_note = ""
-                    if doi.startswith("10.2139/ssrn.") and not _original_ssrn_doi:
+                    # If still nothing, try title-based search for a published version
+                    if result is None and (_ssrn_remap or {}).get("title"):
                         async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as _c:
-                            _ssrn_remap = await apis.resolve_ssrn_doi(doi, _c)
-                        _set_expected({"title": (_ssrn_remap or {}).get("title")})
-
-                        # Try OA PDF URLs discovered by remap
-                        for _oa_url in (_ssrn_remap or {}).get("oa_pdf_urls", []):
-                            _oa_path = await pdf_fetcher.fetch_direct(_oa_url)
-                            if _oa_path:
-                                result = await _cache_pdf_and_return(
-                                    _oa_path, doi, "ssrn_remap_oa",
-                                    pages_str, mode, section_name, range_start, range_end,
-                                )
-                                if result:
-                                    break
-
-                        # If a published DOI was found, re-enter pipeline with it
-                        if result is None and (_ssrn_remap or {}).get("published_doi") and await _same_work(
-                            (_ssrn_remap or {}).get("title"), _ssrn_remap["published_doi"]
+                            _title_remap = await apis.search_by_title_for_published_version(
+                                _ssrn_remap["title"], doi, _c
+                            )
+                        if (
+                            _title_remap and _title_remap.get("published_doi")
+                            and await _same_work(_ssrn_remap["title"], _title_remap["published_doi"], strict=True)
                         ):
-                            _pub_doi = _ssrn_remap["published_doi"]
-                            logger.info("SSRN %s → published %s", doi, _pub_doi)
+                            logger.info(
+                                "SSRN title search %r → %s",
+                                _ssrn_remap["title"][:60], _title_remap["published_doi"],
+                            )
                             result = await fetch_article(
-                                _ArticleId(doi=_pub_doi),
+                                _ArticleId(doi=_title_remap["published_doi"]),
                                 mode=mode, section=section_name,
                                 range_start=range_start, range_end=range_end,
                                 use_proxy=use_proxy, pages=pages_str, source=source,
                                 _original_ssrn_doi=doi,
                             )
 
-                        # If still nothing, try title-based search for a published version
-                        if result is None and (_ssrn_remap or {}).get("title"):
-                            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as _c:
-                                _title_remap = await apis.search_by_title_for_published_version(
-                                    _ssrn_remap["title"], doi, _c
-                                )
+                    # The library catalogue often holds the published
+                    # version, or a free repository copy, of an SSRN paper.
+                    if result is None and (_ssrn_remap or {}).get("title"):
+                        _primo_matches = await _ssrn_primo_matches(_ssrn_remap["title"], doi)
+                        _published_note = _published_in(_primo_matches)
+                        if _published_note:
+                            logger.info("SSRN %s published as %s (Primo)", doi, _published_note)
+                            _current_ctx().expected.setdefault("published_in", _published_note)
+                        _free_tried: set[str] = set()
+                        for _rec in _primo_matches:
+                            for _free in _rec.get("free_urls") or []:
+                                if result is not None or _free in _free_tried or len(_free_tried) >= 2:
+                                    continue
+                                _free_tried.add(_free)
+                                _free_path = await pdf_fetcher.fetch_direct(_free)
+                                if _free_path:
+                                    result = await _cache_pdf_and_return(
+                                        _free_path, doi, "primo_free",
+                                        pages_str, mode, section_name, range_start, range_end,
+                                    )
+                        for _rec in _primo_matches:
+                            _pdoi = (_rec.get("doi") or "").lower().strip()
                             if (
-                                _title_remap and _title_remap.get("published_doi")
-                                and await _same_work(_ssrn_remap["title"], _title_remap["published_doi"], strict=True)
+                                result is None and _pdoi and _rec.get("author_match")
+                                and not _pdoi.startswith("10.2139/")
+                                and await _same_work(_ssrn_remap["title"], _pdoi, strict=True)
                             ):
-                                logger.info(
-                                    "SSRN title search %r → %s",
-                                    _ssrn_remap["title"][:60], _title_remap["published_doi"],
-                                )
+                                logger.info("SSRN %s → %s (Primo, title and author match)", doi, _pdoi)
                                 result = await fetch_article(
-                                    _ArticleId(doi=_title_remap["published_doi"]),
+                                    _ArticleId(doi=_pdoi),
                                     mode=mode, section=section_name,
                                     range_start=range_start, range_end=range_end,
                                     use_proxy=use_proxy, pages=pages_str, source=source,
                                     _original_ssrn_doi=doi,
                                 )
 
-                        # The library catalogue often holds the published
-                        # version, or a free repository copy, of an SSRN paper.
-                        if result is None and (_ssrn_remap or {}).get("title"):
-                            _primo_matches = await _ssrn_primo_matches(_ssrn_remap["title"], doi)
-                            _published_note = _published_in(_primo_matches)
-                            if _published_note:
-                                logger.info("SSRN %s published as %s (Primo)", doi, _published_note)
-                                _current_ctx().expected.setdefault("published_in", _published_note)
-                            _free_tried: set[str] = set()
-                            for _rec in _primo_matches:
-                                for _free in _rec.get("free_urls") or []:
-                                    if result is not None or _free in _free_tried or len(_free_tried) >= 2:
-                                        continue
-                                    _free_tried.add(_free)
-                                    _free_path = await pdf_fetcher.fetch_direct(_free)
-                                    if _free_path:
-                                        result = await _cache_pdf_and_return(
-                                            _free_path, doi, "primo_free",
-                                            pages_str, mode, section_name, range_start, range_end,
-                                        )
-                            for _rec in _primo_matches:
-                                _pdoi = (_rec.get("doi") or "").lower().strip()
-                                if (
-                                    result is None and _pdoi and _rec.get("author_match")
-                                    and not _pdoi.startswith("10.2139/")
-                                    and await _same_work(_ssrn_remap["title"], _pdoi, strict=True)
-                                ):
-                                    logger.info("SSRN %s → %s (Primo, title and author match)", doi, _pdoi)
-                                    result = await fetch_article(
-                                        _ArticleId(doi=_pdoi),
-                                        mode=mode, section=section_name,
-                                        range_start=range_start, range_end=range_end,
-                                        use_proxy=use_proxy, pages=pages_str, source=source,
-                                        _original_ssrn_doi=doi,
-                                    )
+                # ── Step 1: Gather candidate PDF URLs from external APIs ────────
+                s2_paper = None
+                oa_paper = None
+                unpaywall_data = None
 
-                    # ── Step 1: Gather candidate PDF URLs from external APIs ────────
-                    s2_paper = None
-                    oa_paper = None
-                    unpaywall_data = None
+                metadata = await asyncio.gather(
+                    apis.s2_paper(f"DOI:{doi}"), apis.openalex_work(doi),
+                    apis.unpaywall_lookup(doi), return_exceptions=True,
+                )
+                s2_paper, oa_paper, unpaywall_data = [m if isinstance(m, dict) else None for m in metadata]
 
-                    metadata = await asyncio.gather(
-                        apis.s2_paper(f"DOI:{doi}"), apis.openalex_work(doi),
-                        apis.unpaywall_lookup(doi), return_exceptions=True,
-                    )
-                    s2_paper, oa_paper, unpaywall_data = [m if isinstance(m, dict) else None for m in metadata]
+                # Build citation metadata from whatever API data we have
+                cite_meta: dict = {}
+                if s2_paper:
+                    cite_meta["title"] = s2_paper.get("title", "")
+                    cite_meta["year"] = s2_paper.get("year", "")
+                    cite_meta["venue"] = s2_paper.get("venue", "")
+                    authors = s2_paper.get("authors", [])
+                    if authors:
+                        cite_meta["authors"] = [a.get("name", "") for a in authors if a.get("name")]
+                if oa_paper and not cite_meta.get("title"):
+                    cite_meta["title"] = oa_paper.get("title", "")
+                    cite_meta["year"] = str(oa_paper.get("publication_year", ""))
+                    # OpenAlex has authorship structure
+                    authorships = oa_paper.get("authorships", [])
+                    if authorships:
+                        cite_meta["authors"] = [
+                            a.get("author", {}).get("display_name", "")
+                            for a in authorships if a.get("author", {}).get("display_name")
+                        ]
 
-                    # Build citation metadata from whatever API data we have
-                    cite_meta: dict = {}
-                    if s2_paper:
-                        cite_meta["title"] = s2_paper.get("title", "")
-                        cite_meta["year"] = s2_paper.get("year", "")
-                        cite_meta["venue"] = s2_paper.get("venue", "")
-                        authors = s2_paper.get("authors", [])
-                        if authors:
-                            cite_meta["authors"] = [a.get("name", "") for a in authors if a.get("name")]
-                    if oa_paper and not cite_meta.get("title"):
-                        cite_meta["title"] = oa_paper.get("title", "")
-                        cite_meta["year"] = str(oa_paper.get("publication_year", ""))
-                        # OpenAlex has authorship structure
-                        authorships = oa_paper.get("authorships", [])
-                        if authorships:
-                            cite_meta["authors"] = [
-                                a.get("author", {}).get("display_name", "")
-                                for a in authorships if a.get("author", {}).get("display_name")
-                            ]
+                candidate_urls = apis.collect_pdf_urls(s2_paper, oa_paper, unpaywall_data)
 
-                    candidate_urls = apis.collect_pdf_urls(s2_paper, oa_paper, unpaywall_data)
+                # The record every later tier must match.
+                _set_expected(cite_meta)
+                if not _current_ctx().expected.get("title") and _is_real_doi(doi):
+                    _set_expected(await _expected_for(doi))
+                if not cite_meta.get("title") and _current_ctx().expected.get("title"):
+                    cite_meta.update({k: v for k, v in _current_ctx().expected.items() if v})
 
-                    # The record every later tier must match.
-                    _set_expected(cite_meta)
-                    if not _current_ctx().expected.get("title") and _is_real_doi(doi):
-                        _set_expected(await _expected_for(doi))
-                    if not cite_meta.get("title") and _current_ctx().expected.get("title"):
-                        cite_meta.update({k: v for k, v in _current_ctx().expected.items() if v})
+                # ── Fallback service: look up now, download last ────────
+                # The Mapping DB read (and a check of which Fallback URL is
+                # up) runs alongside the slower tiers; a file is downloaded
+                # only when they fail, or straight away when they are very
+                # likely to (a whole book, or a closed work with no proxy).
+                _fb_task = None
+                if fallback_service.db_available() and _is_real_doi(doi) and not force_html:
+                    _fb_task = asyncio.create_task(_fallback_candidates(doi, dict(cite_meta)))
+                    _work_type = (oa_paper or {}).get("type") or (
+                        ((s2_paper or {}).get("publicationTypes") or [None])[0])
+                    if result is None and _fallback_expected_to_fail(
+                        doi, candidate_urls, use_proxy, _work_type,
+                    ):
+                        logger.info("No open copy of %s and later tiers unlikely; trying fallback first", doi)
+                        result = await _fallback_tier(
+                            await _fb_task, doi, pages_str, mode, section_name, range_start, range_end,
+                        )
 
-                    # ── Fallback service: look up now, download last ────────
-                    # The Mapping DB read (and a check of which Fallback URL is
-                    # up) runs alongside the slower tiers; a file is downloaded
-                    # only when they fail, or straight away when they are very
-                    # likely to (a whole book, or a closed work with no proxy).
-                    _fb_task = None
-                    if fallback_service.db_available() and _is_real_doi(doi) and not force_html:
-                        _fb_task = asyncio.create_task(_fallback_candidates(doi, dict(cite_meta)))
-                        _work_type = (oa_paper or {}).get("type") or (
-                            ((s2_paper or {}).get("publicationTypes") or [None])[0])
-                        if result is None and _fallback_expected_to_fail(
-                            doi, candidate_urls, use_proxy, _work_type,
-                        ):
-                            logger.info("No open copy of %s and later tiers unlikely; trying fallback first", doi)
-                            result = await _fallback_tier(
-                                await _fb_task, doi, pages_str, mode, section_name, range_start, range_end,
-                            )
+                # ── Step 2: Direct HTTP on candidate URLs (fast; handles arXiv/OA) ──
+                config.evict_cache_lru()
+                for candidate in candidate_urls:
+                    url = candidate["url"]
+                    source = candidate["source"]
+                    pdf_cached = pdf_fetcher._cache_path(url)
+                    if pdf_cached.exists() and pdf_fetcher._is_pdf_file(pdf_cached):
+                        logger.info("Cache hit for %s", url)
+                        result = await _cache_pdf_and_return(
+                            pdf_cached, doi, f"{source} (cached)",
+                            pages_str, mode, section_name, range_start, range_end,
+                        )
+                        if result:
+                            break
+                    path = await pdf_fetcher.fetch_direct(url)
+                    if path:
+                        result = await _cache_pdf_and_return(
+                            path, doi, f"{source} (direct)",
+                            pages_str, mode, section_name, range_start, range_end,
+                        )
+                        if result:
+                            break
 
-                    # ── Step 2: Direct HTTP on candidate URLs (fast; handles arXiv/OA) ──
-                    config.evict_cache_lru()
-                    for candidate in candidate_urls:
-                        url = candidate["url"]
-                        source = candidate["source"]
-                        pdf_cached = pdf_fetcher._cache_path(url)
-                        if pdf_cached.exists() and pdf_fetcher._is_pdf_file(pdf_cached):
-                            logger.info("Cache hit for %s", url)
-                            result = await _cache_pdf_and_return(
-                                pdf_cached, doi, f"{source} (cached)",
-                                pages_str, mode, section_name, range_start, range_end,
-                            )
-                            if result:
-                                break
-                        path = await pdf_fetcher.fetch_direct(url)
-                        if path:
-                            result = await _cache_pdf_and_return(
-                                path, doi, f"{source} (direct)",
-                                pages_str, mode, section_name, range_start, range_end,
-                            )
-                            if result:
-                                break
-
-                    # ── Step 2b: CORE.ac.uk ─────────────────────────────────────────
-                    if result is None and config.core_api_key:
-                        _core_title = cite_meta.get("title") or (_ssrn_remap or {}).get("title")
-                        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as _cc:
-                            # DOI lookup first, then title if no direct hit
-                            _core_hits = await core_api.search_core(doi=doi, client=_cc)
-                            if not _core_hits and _core_title:
-                                _core_hits = await core_api.search_core(title=_core_title, client=_cc)
-                            for _ch in _core_hits:
-                                if _ch.get("core_id"):
-                                    _core_path = await core_api.download_from_core(
-                                        _ch["core_id"], _ch.get("download_url"), _cc
-                                    )
-                                    if _core_path:
-                                        result = await _cache_pdf_and_return(
-                                            _core_path, doi, "core.ac.uk",
-                                            pages_str, mode, section_name, range_start, range_end,
-                                        )
-                                        if result:
-                                            break
-                                # Also try sourceFulltextUrls directly
-                                if result is None:
-                                    for _src_url in _ch.get("source_fulltext_urls") or []:
-                                        _src_path = await pdf_fetcher.fetch_direct(_src_url)
-                                        if _src_path:
-                                            result = await _cache_pdf_and_return(
-                                                _src_path, doi, "core_source_url",
-                                                pages_str, mode, section_name, range_start, range_end,
-                                            )
-                                            if result:
-                                                break
-                                if result:
-                                    break
-
-                    # ── Step 2c: Web search fallback (Serper / Brave) ────────────────
-                    if result is None and (config.serper_api_key or config.brave_search_api_key):
-                        _ws_title = cite_meta.get("title") or (_ssrn_remap or {}).get("title")
-                        if _ws_title:
-                            _ws_authors = cite_meta.get("authors") or []
-                            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as _wc:
-                                _ws_hits = await web_search.search_for_pdf(
-                                    _ws_title, _ws_authors, _wc
+                # ── Step 2b: CORE.ac.uk ─────────────────────────────────────────
+                if result is None and config.core_api_key:
+                    _core_title = cite_meta.get("title") or (_ssrn_remap or {}).get("title")
+                    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as _cc:
+                        # DOI lookup first, then title if no direct hit
+                        _core_hits = await core_api.search_core(doi=doi, client=_cc)
+                        if not _core_hits and _core_title:
+                            _core_hits = await core_api.search_core(title=_core_title, client=_cc)
+                        for _ch in _core_hits:
+                            if _ch.get("core_id"):
+                                _core_path = await core_api.download_from_core(
+                                    _ch["core_id"], _ch.get("download_url"), _cc
                                 )
-                            for _wh in _ws_hits:
-                                _ws_url = _wh["url"]
-                                # Only attempt direct PDF URLs; landing pages are
-                                # handled by the stealth browser tier (step 3).
-                                _ws_url_lower = _ws_url.lower()
-                                if (
-                                    not _ws_url_lower.endswith(".pdf")
-                                    and "viewcontent.cgi" not in _ws_url_lower
-                                ):
-                                    continue
-                                _ws_path = await pdf_fetcher.fetch_direct(_ws_url)
-                                if not _ws_path and use_proxy:
-                                    _ws_path = await pdf_fetcher.fetch_proxied(_ws_url)
-                                if _ws_path:
-                                    # Validate: is this actually the paper we wanted?
-                                    if not pdf_fetcher._pdf_matches_expected_paper(
-                                        _ws_path, _ws_title, _ws_authors
-                                    ):
-                                        logger.info(
-                                            "Web search result rejected by validation: %s",
-                                            _ws_url,
-                                        )
-                                        try:
-                                            _ws_path.unlink(missing_ok=True)
-                                        except OSError:
-                                            pass
-                                        continue
+                                if _core_path:
                                     result = await _cache_pdf_and_return(
-                                        _ws_path, doi, f"web_search ({_wh['source']})",
+                                        _core_path, doi, "core.ac.uk",
                                         pages_str, mode, section_name, range_start, range_end,
                                     )
                                     if result:
                                         break
+                            # Also try sourceFulltextUrls directly
+                            if result is None:
+                                for _src_url in _ch.get("source_fulltext_urls") or []:
+                                    _src_path = await pdf_fetcher.fetch_direct(_src_url)
+                                    if _src_path:
+                                        result = await _cache_pdf_and_return(
+                                            _src_path, doi, "core_source_url",
+                                            pages_str, mode, section_name, range_start, range_end,
+                                        )
+                                        if result:
+                                            break
+                            if result:
+                                break
 
-                    # ── Step 2d: ProQuest (aggregated journals, by DOI) ──────────────
-                    # Plain HTTP through the institutional proxy, a few seconds,
-                    # and usually the publisher's PDF; tried before the slow
-                    # browser tiers. A record with only HTML full text waits
-                    # until after them, since a publisher PDF is better.
-                    _pq_record = None
-                    if result is None and not force_html:
-                        _pq_record = await _proquest_doi_record(doi)
-                        if _pq_record is not None and _pq_record.has_pdf:
-                            from .. import proquest as _pq
-                            try:
-                                _pq_path = await _pq.fetch_pdf(_pq_record.doc_id)
-                            except Exception as _pqe:
-                                logger.info("ProQuest PDF failed for %s: %s", doi, _pqe)
-                                _pq_path = None
-                            if _pq_path:
+                # ── Step 2c: Web search fallback (Serper / Brave) ────────────────
+                if result is None and (config.serper_api_key or config.brave_search_api_key):
+                    _ws_title = cite_meta.get("title") or (_ssrn_remap or {}).get("title")
+                    if _ws_title:
+                        _ws_authors = cite_meta.get("authors") or []
+                        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as _wc:
+                            _ws_hits = await web_search.search_for_pdf(
+                                _ws_title, _ws_authors, _wc
+                            )
+                        for _wh in _ws_hits:
+                            _ws_url = _wh["url"]
+                            # Only attempt direct PDF URLs; landing pages are
+                            # handled by the stealth browser tier (step 3).
+                            _ws_url_lower = _ws_url.lower()
+                            if (
+                                not _ws_url_lower.endswith(".pdf")
+                                and "viewcontent.cgi" not in _ws_url_lower
+                            ):
+                                continue
+                            _ws_path = await pdf_fetcher.fetch_direct(_ws_url)
+                            if not _ws_path and use_proxy:
+                                _ws_path = await pdf_fetcher.fetch_proxied(_ws_url)
+                            if _ws_path:
+                                # Validate: is this actually the paper we wanted?
+                                if not pdf_fetcher._pdf_matches_expected_paper(
+                                    _ws_path, _ws_title, _ws_authors
+                                ):
+                                    logger.info(
+                                        "Web search result rejected by validation: %s",
+                                        _ws_url,
+                                    )
+                                    try:
+                                        _ws_path.unlink(missing_ok=True)
+                                    except OSError:
+                                        pass
+                                    continue
                                 result = await _cache_pdf_and_return(
-                                    _pq_path, doi, "proquest",
+                                    _ws_path, doi, f"web_search ({_wh['source']})",
                                     pages_str, mode, section_name, range_start, range_end,
                                 )
+                                if result:
+                                    break
 
-                    # ── Step 3: Scrapling fetch of DOI landing page ──────────────────
-                    #
-                    # For normal fetches: delegates to _extract_from_landing_page which
-                    # handles citation_pdf_url, trafilatura, and PDF link scanning.
-                    # For force_html: keeps inline for the specialised cache-refresh logic.
-                    if result is None and not force_html and not doi.startswith("url:"):
-                        doi_url = (
-                            f"https://doi.org/{doi}" if not doi.startswith("http") else doi
-                        )
-                        lp = await _extract_from_landing_page(doi_url, use_proxy, expected_doi=doi)
-                        if lp:
-                            if lp["pdf_path"]:
-                                result = await _cache_pdf_and_return(
-                                    lp["pdf_path"], doi, lp["source"],
-                                    pages_str, mode, section_name, range_start, range_end,
+                # ── Step 2d: ProQuest (aggregated journals, by DOI) ──────────────
+                # Plain HTTP through the institutional proxy, a few seconds,
+                # and usually the publisher's PDF; tried before the slow
+                # browser tiers. A record with only HTML full text waits
+                # until after them, since a publisher PDF is better.
+                _pq_record = None
+                if result is None and not force_html:
+                    _pq_record = await _proquest_doi_record(doi)
+                    if _pq_record is not None and _pq_record.has_pdf:
+                        from .. import proquest as _pq
+                        try:
+                            _pq_path = await _pq.fetch_pdf(_pq_record.doc_id)
+                        except Exception as _pqe:
+                            logger.info("ProQuest PDF failed for %s: %s", doi, _pqe)
+                            _pq_path = None
+                        if _pq_path:
+                            result = await _cache_pdf_and_return(
+                                _pq_path, doi, "proquest",
+                                pages_str, mode, section_name, range_start, range_end,
+                            )
+
+                # ── Step 3: Scrapling fetch of DOI landing page ──────────────────
+                #
+                # For normal fetches: delegates to _extract_from_landing_page which
+                # handles citation_pdf_url, trafilatura, and PDF link scanning.
+                # For force_html: keeps inline for the specialised cache-refresh logic.
+                if result is None and not force_html and not doi.startswith("url:"):
+                    doi_url = (
+                        f"https://doi.org/{doi}" if not doi.startswith("http") else doi
+                    )
+                    lp = await _extract_from_landing_page(doi_url, use_proxy, expected_doi=doi)
+                    if lp:
+                        if lp["pdf_path"]:
+                            result = await _cache_pdf_and_return(
+                                lp["pdf_path"], doi, lp["source"],
+                                pages_str, mode, section_name, range_start, range_end,
+                            )
+                        elif lp["text"]:
+                            raw_text = lp["text"]
+                            cached_article = _accept_text(
+                                doi, raw_text, lp["source"],
+                                sections=lp["sections"],
+                                section_detection=lp["section_detection"],
+                                word_count=lp["word_count"],
+                                metadata=cite_meta,
+                                page_title=lp.get("page_title", ""),
+                                page_doi=lp.get("page_doi", ""),
+                            )
+                            if cached_article is not None:
+                                result = _apply_mode_filter(
+                                    cached_article, mode, section_name, range_start, range_end
                                 )
-                            elif lp["text"]:
-                                raw_text = lp["text"]
-                                cached_article = _accept_text(
-                                    doi, raw_text, lp["source"],
-                                    sections=lp["sections"],
-                                    section_detection=lp["section_detection"],
-                                    word_count=lp["word_count"],
-                                    metadata=cite_meta,
-                                    page_title=lp.get("page_title", ""),
-                                    page_doi=lp.get("page_doi", ""),
-                                )
+
+                if force_html:
+                    doi_url = (
+                        f"https://doi.org/{doi}" if not doi.startswith("http") else doi
+                    )
+                    scrapling_path, html, final_url = await pdf_fetcher.fetch_with_scrapling(
+                        doi_url, use_proxy=use_proxy
+                    )
+                    # force_html: skip direct PDF, use HTML extraction only.
+                    if html:
+                        effective_url = final_url or doi_url
+                        meta = content_extractor.extract_citation_meta(html, effective_url)
+                        citation_doi = meta.get("citation_doi", "")
+                        if citation_doi and zotero._normalize_doi(citation_doi) != zotero._normalize_doi(doi):
+                            logger.warning(
+                                "DOI mismatch: requested %s, page reports %s — discarding HTML",
+                                doi, citation_doi,
+                            )
+                            html = None
+                        if html:
+                            extraction = await content_extractor.extract_article_with_sections(
+                                html, effective_url
+                            )
+                            if extraction:
+                                raw_text = extraction["text"]
+                                sections = extraction["sections"] or content_extractor.detect_sections_from_text(raw_text)
+                                section_det = extraction["section_detection"] if extraction["sections"] else "text_heuristic"
+                                html_source = f"html_extraction ({extraction['source']})"
+                                html_words = extraction["word_count"]
+                                html_sections = len(sections)
+                                html_is_good = html_words > 1500 and html_sections >= 3
+                                _prior = text_cache.get_cached(doi)
+                                if html_is_good or _prior is None:
+                                    cached_article = _accept_text(
+                                        doi, raw_text, html_source,
+                                        sections=sections,
+                                        section_detection=section_det,
+                                        word_count=html_words,
+                                        metadata=cite_meta,
+                                        page_title=meta.get("citation_title", ""),
+                                        page_doi=citation_doi,
+                                    )
+                                else:
+                                    # HTML exists but isn't good enough to replace cache
+                                    cached_article = _prior
                                 if cached_article is not None:
                                     result = _apply_mode_filter(
                                         cached_article, mode, section_name, range_start, range_end
                                     )
 
-                    if force_html:
+                # ── Step 4: Proxied fetch on candidates (institutional access) ───
+                if result is None and use_proxy and config.gost_proxy_url:
+                    for candidate in candidate_urls:
+                        path = await pdf_fetcher.fetch_proxied(candidate["url"])
+                        if path:
+                            result = await _cache_pdf_and_return(
+                                path, doi, f"{candidate['source']} (proxied)",
+                                pages_str, mode, section_name, range_start, range_end,
+                            )
+                            if result:
+                                break
+                    if result is None and not doi.startswith("url:"):
                         doi_url = (
                             f"https://doi.org/{doi}" if not doi.startswith("http") else doi
                         )
-                        scrapling_path, html, final_url = await pdf_fetcher.fetch_with_scrapling(
-                            doi_url, use_proxy=use_proxy
+                        path = await pdf_fetcher.fetch_proxied(doi_url)
+                        if path:
+                            result = await _cache_pdf_and_return(
+                                path, doi, "doi_redirect (proxied)",
+                                pages_str, mode, section_name, range_start, range_end,
+                            )
+
+                # ── Step 5: Browser on candidate URLs (last resort) ─────────────
+                # A one-shot browser fetch of a PDF returns only the viewer
+                # page, so the bytes are fetched inside a browser session.
+                if result is None and config.use_stealth_browser:
+                    for candidate in candidate_urls[:3]:
+                        scrap_path = await pdf_fetcher.fetch_pdf_in_browser(
+                            candidate["url"], use_proxy=use_proxy
                         )
-                        # force_html: skip direct PDF, use HTML extraction only.
-                        if html:
-                            effective_url = final_url or doi_url
-                            meta = content_extractor.extract_citation_meta(html, effective_url)
-                            citation_doi = meta.get("citation_doi", "")
-                            if citation_doi and zotero._normalize_doi(citation_doi) != zotero._normalize_doi(doi):
-                                logger.warning(
-                                    "DOI mismatch: requested %s, page reports %s — discarding HTML",
-                                    doi, citation_doi,
-                                )
-                                html = None
-                            if html:
-                                extraction = await content_extractor.extract_article_with_sections(
-                                    html, effective_url
-                                )
-                                if extraction:
-                                    raw_text = extraction["text"]
-                                    sections = extraction["sections"] or content_extractor.detect_sections_from_text(raw_text)
-                                    section_det = extraction["section_detection"] if extraction["sections"] else "text_heuristic"
-                                    html_source = f"html_extraction ({extraction['source']})"
-                                    html_words = extraction["word_count"]
-                                    html_sections = len(sections)
-                                    html_is_good = html_words > 1500 and html_sections >= 3
-                                    _prior = text_cache.get_cached(doi)
-                                    if html_is_good or _prior is None:
-                                        cached_article = _accept_text(
-                                            doi, raw_text, html_source,
-                                            sections=sections,
-                                            section_detection=section_det,
-                                            word_count=html_words,
-                                            metadata=cite_meta,
-                                            page_title=meta.get("citation_title", ""),
-                                            page_doi=citation_doi,
-                                        )
-                                    else:
-                                        # HTML exists but isn't good enough to replace cache
-                                        cached_article = _prior
-                                    if cached_article is not None:
-                                        result = _apply_mode_filter(
-                                            cached_article, mode, section_name, range_start, range_end
-                                        )
-
-                    # ── Step 4: Proxied fetch on candidates (institutional access) ───
-                    if result is None and use_proxy and config.gost_proxy_url:
-                        for candidate in candidate_urls:
-                            path = await pdf_fetcher.fetch_proxied(candidate["url"])
-                            if path:
-                                result = await _cache_pdf_and_return(
-                                    path, doi, f"{candidate['source']} (proxied)",
-                                    pages_str, mode, section_name, range_start, range_end,
-                                )
-                                if result:
-                                    break
-                        if result is None and not doi.startswith("url:"):
-                            doi_url = (
-                                f"https://doi.org/{doi}" if not doi.startswith("http") else doi
+                        if scrap_path:
+                            result = await _cache_pdf_and_return(
+                                scrap_path, doi, f"{candidate['source']} (scrapling)",
+                                pages_str, mode, section_name, range_start, range_end,
                             )
-                            path = await pdf_fetcher.fetch_proxied(doi_url)
-                            if path:
-                                result = await _cache_pdf_and_return(
-                                    path, doi, "doi_redirect (proxied)",
-                                    pages_str, mode, section_name, range_start, range_end,
-                                )
+                            if result:
+                                break
 
-                    # ── Step 5: Browser on candidate URLs (last resort) ─────────────
-                    # A one-shot browser fetch of a PDF returns only the viewer
-                    # page, so the bytes are fetched inside a browser session.
-                    if result is None and config.use_stealth_browser:
-                        for candidate in candidate_urls[:3]:
-                            scrap_path = await pdf_fetcher.fetch_pdf_in_browser(
-                                candidate["url"], use_proxy=use_proxy
+                # ── Step 5b: ProQuest HTML full text ─────────────────────────────
+                if (result is None and _pq_record is not None and _pq_record.has_html
+                        and not pages_str):
+                    try:
+                        result = await _proquest_html(
+                            _pq_record, doi, mode, section_name, range_start, range_end,
+                            dict(cite_meta),
+                        )
+                    except Exception as _pqe:
+                        logger.info("ProQuest HTML failed for %s: %s", doi, _pqe)
+
+                # ── Step 6: HeinOnline (law review + institutional proxy) ────────
+                # SSRN papers carry no journal ("SSRN Electronic Journal"),
+                # so law papers there are recognised from other records.
+                _hein_title = cite_meta.get("title") or (_ssrn_remap or {}).get("title")
+                _is_law = web_search._looks_like_law_review(cite_meta)
+                if result is None and not _is_law and _hein_title and doi.startswith("10.2139/ssrn."):
+                    _law_reason = _ssrn_law_reason(oa_paper, _primo_matches)
+                    _is_law = bool(_law_reason)
+                    if _is_law:
+                        logger.info("SSRN %s looks like law (%s); trying HeinOnline", doi, _law_reason)
+                if result is None and _is_law:
+                    if _hein_title:
+                        _hein_path = await web_search.fetch_from_heinonline(_hein_title)
+                        if _hein_path:
+                            result = await _cache_pdf_and_return(
+                                _hein_path, doi, "heinonline",
+                                pages_str, mode, section_name, range_start, range_end,
                             )
-                            if scrap_path:
+
+                # ── Step 8: SSRN cookie injection ────────────────────────────────
+                if result is None and doi.startswith("10.2139/ssrn.") and config.ssrn_cookies:
+                    _ssrn_id = doi.rsplit(".", 1)[-1]
+                    _ssrn_page_url = f"https://papers.ssrn.com/sol3/papers.cfm?abstract_id={_ssrn_id}"
+                    logger.info("Trying SSRN cookie injection for %s", doi)
+                    _ssrn_html = await web_search.fetch_ssrn_with_cookies(_ssrn_page_url)
+                    if _ssrn_html:
+                        # Extract direct PDF link from the SSRN page
+                        _ssrn_pdf_link = pdf_fetcher._extract_pdf_link_from_html(
+                            _ssrn_html, _ssrn_page_url
+                        )
+                        if _ssrn_pdf_link:
+                            _ssrn_path = await pdf_fetcher.fetch_direct(_ssrn_pdf_link)
+                            if not _ssrn_path and use_proxy:
+                                _ssrn_path = await pdf_fetcher.fetch_proxied(_ssrn_pdf_link)
+                            if _ssrn_path:
                                 result = await _cache_pdf_and_return(
-                                    scrap_path, doi, f"{candidate['source']} (scrapling)",
+                                    _ssrn_path, doi, "ssrn_cookies",
                                     pages_str, mode, section_name, range_start, range_end,
                                 )
-                                if result:
-                                    break
-
-                    # ── Step 5b: ProQuest HTML full text ─────────────────────────────
-                    if (result is None and _pq_record is not None and _pq_record.has_html
-                            and not pages_str):
-                        try:
-                            result = await _proquest_html(
-                                _pq_record, doi, mode, section_name, range_start, range_end,
-                                dict(cite_meta),
-                            )
-                        except Exception as _pqe:
-                            logger.info("ProQuest HTML failed for %s: %s", doi, _pqe)
-
-                    # ── Step 6: HeinOnline (law review + institutional proxy) ────────
-                    # SSRN papers carry no journal ("SSRN Electronic Journal"),
-                    # so law papers there are recognised from other records.
-                    _hein_title = cite_meta.get("title") or (_ssrn_remap or {}).get("title")
-                    _is_law = web_search._looks_like_law_review(cite_meta)
-                    if result is None and not _is_law and _hein_title and doi.startswith("10.2139/ssrn."):
-                        _law_reason = _ssrn_law_reason(oa_paper, _primo_matches)
-                        _is_law = bool(_law_reason)
-                        if _is_law:
-                            logger.info("SSRN %s looks like law (%s); trying HeinOnline", doi, _law_reason)
-                    if result is None and _is_law:
-                        if _hein_title:
-                            _hein_path = await web_search.fetch_from_heinonline(_hein_title)
-                            if _hein_path:
-                                result = await _cache_pdf_and_return(
-                                    _hein_path, doi, "heinonline",
-                                    pages_str, mode, section_name, range_start, range_end,
-                                )
-
-                    # ── Step 8: SSRN cookie injection ────────────────────────────────
-                    if result is None and doi.startswith("10.2139/ssrn.") and config.ssrn_cookies:
-                        _ssrn_id = doi.rsplit(".", 1)[-1]
-                        _ssrn_page_url = f"https://papers.ssrn.com/sol3/papers.cfm?abstract_id={_ssrn_id}"
-                        logger.info("Trying SSRN cookie injection for %s", doi)
-                        _ssrn_html = await web_search.fetch_ssrn_with_cookies(_ssrn_page_url)
-                        if _ssrn_html:
-                            # Extract direct PDF link from the SSRN page
-                            _ssrn_pdf_link = pdf_fetcher._extract_pdf_link_from_html(
+                        # Also try HTML extraction if the page has full text
+                        if result is None:
+                            _ssrn_extraction = await content_extractor.extract_article_with_sections(
                                 _ssrn_html, _ssrn_page_url
                             )
-                            if _ssrn_pdf_link:
-                                _ssrn_path = await pdf_fetcher.fetch_direct(_ssrn_pdf_link)
-                                if not _ssrn_path and use_proxy:
-                                    _ssrn_path = await pdf_fetcher.fetch_proxied(_ssrn_pdf_link)
-                                if _ssrn_path:
-                                    result = await _cache_pdf_and_return(
-                                        _ssrn_path, doi, "ssrn_cookies",
-                                        pages_str, mode, section_name, range_start, range_end,
-                                    )
-                            # Also try HTML extraction if the page has full text
-                            if result is None:
-                                _ssrn_extraction = await content_extractor.extract_article_with_sections(
-                                    _ssrn_html, _ssrn_page_url
+                            if _ssrn_extraction and _ssrn_extraction.get("word_count", 0) > 1500:
+                                _raw = _ssrn_extraction["text"]
+                                _secs = _ssrn_extraction["sections"] or content_extractor.detect_sections_from_text(_raw)
+                                _cached_art = _accept_text(
+                                    doi, _raw, "ssrn_cookies_html",
+                                    sections=_secs,
+                                    section_detection=_ssrn_extraction.get("section_detection", "text_heuristic"),
+                                    word_count=_ssrn_extraction["word_count"],
+                                    metadata=cite_meta,
                                 )
-                                if _ssrn_extraction and _ssrn_extraction.get("word_count", 0) > 1500:
-                                    _raw = _ssrn_extraction["text"]
-                                    _secs = _ssrn_extraction["sections"] or content_extractor.detect_sections_from_text(_raw)
-                                    _cached_art = _accept_text(
-                                        doi, _raw, "ssrn_cookies_html",
-                                        sections=_secs,
-                                        section_detection=_ssrn_extraction.get("section_detection", "text_heuristic"),
-                                        word_count=_ssrn_extraction["word_count"],
-                                        metadata=cite_meta,
+                                if _cached_art is not None:
+                                    result = _apply_mode_filter(
+                                        _cached_art, mode, section_name, range_start, range_end
                                     )
-                                    if _cached_art is not None:
-                                        result = _apply_mode_filter(
-                                            _cached_art, mode, section_name, range_start, range_end
-                                        )
 
-                    # ── Step 9: Fallback service (last resort) ───────────────────────
-                    _fb_candidates: list[dict] = []
-                    if _fb_task is not None:
-                        _fb_candidates = await _fb_task
-                        if result is None:
-                            result = await _fallback_tier(
-                                _fb_candidates, doi, pages_str, mode, section_name, range_start, range_end,
-                            )
-
-                    # ── Failure ──────────────────────────────────────────────────────
+                # ── Step 9: Fallback service (last resort) ───────────────────────
+                _fb_candidates: list[dict] = []
+                if _fb_task is not None:
+                    _fb_candidates = await _fb_task
                     if result is None:
-                        _original_doi = _original_ssrn_doi or doi
-                        _is_ssrn = _original_doi.startswith("10.2139/ssrn.")
+                        result = await _fallback_tier(
+                            _fb_candidates, doi, pages_str, mode, section_name, range_start, range_end,
+                        )
 
-                        if _is_ssrn:
-                            _ssrn_id = _original_doi.rsplit(".", 1)[-1]
-                            _ssrn_url = f"https://papers.ssrn.com/sol3/papers.cfm?abstract_id={_ssrn_id}"
-                            _pub_note = ""
-                            if _published_note:
-                                _pub_note = (
-                                    f"\n\nPublished version (library catalogue): {_published_note}. "
-                                    "The library or HeinOnline may hold it; search for it by title.\n"
-                                )
-                            if (_ssrn_remap or {}).get("published_doi"):
-                                _pub_note += (
-                                    "\n\nNote: this paper may also be published as "
-                                    f"https://doi.org/{_ssrn_remap['published_doi']} — "
-                                    "try fetch_fulltext on that DOI if available.\n"
-                                )
-                            _ssrn_lines = [
-                                f"Could not retrieve {_original_doi} automatically "
-                                "(SSRN blocks bots).\n\n",
-                                "**Surface this clickable link to the user so they can grab it themselves:**\n\n",
-                                f"  → {_ssrn_url}\n\n",
-                                "Recommended: open the link, then use the **Zotero browser connector** "
-                                "to save the PDF + metadata to their library. Once it's in Zotero, "
-                                "this MCP will find it automatically on future searches (search_papers "
-                                "checks Zotero first) — no DOI juggling needed next time.\n\n",
-                                "Alternatives: download the PDF and attach it directly to this "
-                                "conversation, or drop it into Zotero manually.\n",
-                                _pub_note,
-                                "\nOnce the paper is available, re-run this request.",
-                            ]
-                            _ssrn_text = "".join(_ssrn_lines)
-                            result = FetchedArticle(
-                                doi=doi, text=_ssrn_text, source="", error=_ssrn_text,
+                # ── Failure ──────────────────────────────────────────────────────
+                if result is None:
+                    _original_doi = _original_ssrn_doi or doi
+                    _is_ssrn = _original_doi.startswith("10.2139/ssrn.")
+
+                    if _is_ssrn:
+                        _ssrn_id = _original_doi.rsplit(".", 1)[-1]
+                        _ssrn_url = f"https://papers.ssrn.com/sol3/papers.cfm?abstract_id={_ssrn_id}"
+                        _pub_note = ""
+                        if _published_note:
+                            _pub_note = (
+                                f"\n\nPublished version (library catalogue): {_published_note}. "
+                                "The library or HeinOnline may hold it; search for it by title.\n"
                             )
-                        else:
-                            sources_tried = [c["source"] for c in candidate_urls]
-                            doi_url = f"https://doi.org/{doi}"
-                            _hints: list[str] = []
+                        if (_ssrn_remap or {}).get("published_doi"):
+                            _pub_note += (
+                                "\n\nNote: this paper may also be published as "
+                                f"https://doi.org/{_ssrn_remap['published_doi']} — "
+                                "try fetch_fulltext on that DOI if available.\n"
+                            )
+                        _ssrn_lines = [
+                            f"Could not retrieve {_original_doi} automatically "
+                            "(SSRN blocks bots).\n\n",
+                            "**Surface this clickable link to the user so they can grab it themselves:**\n\n",
+                            f"  → {_ssrn_url}\n\n",
+                            "Recommended: open the link, then use the **Zotero browser connector** "
+                            "to save the PDF + metadata to their library. Once it's in Zotero, "
+                            "this MCP will find it automatically on future searches (search_papers "
+                            "checks Zotero first) — no DOI juggling needed next time.\n\n",
+                            "Alternatives: download the PDF and attach it directly to this "
+                            "conversation, or drop it into Zotero manually.\n",
+                            _pub_note,
+                            "\nOnce the paper is available, re-run this request.",
+                        ]
+                        _ssrn_text = "".join(_ssrn_lines)
+                        result = FetchedArticle(
+                            doi=doi, text=_ssrn_text, source="", error=_ssrn_text,
+                        )
+                    else:
+                        sources_tried = [c["source"] for c in candidate_urls]
+                        doi_url = f"https://doi.org/{doi}"
+                        _hints: list[str] = []
 
-                            if not use_proxy and config.gost_proxy_url:
-                                _hints.append(
-                                    "\n→ Try with institutional proxy: "
-                                    f"fetch_fulltext(doi=\"{doi}\", use_proxy=true)\n"
-                                )
-                            elif not config.gost_proxy_url:
-                                _hints.append(
-                                    "\n→ No institutional proxy configured. If you have institutional access, "
-                                    "configure GOST_PROXY_URL in .env.\n"
-                                )
-
-                            _hints.append(f"→ Check available URLs: find_pdf_urls(doi=\"{doi}\")\n")
-                            _hints.append(f"→ Verify metadata: get_paper(identifier=\"{doi}\")\n")
+                        if not use_proxy and config.gost_proxy_url:
                             _hints.append(
-                                f"\n**Ask the user to:**\n"
-                                f"1. Open {doi_url} in their browser and download the PDF\n"
-                                f"2. Save it to Zotero, or attach the PDF to this conversation\n"
-                                f"\nOnce available, re-run this request."
+                                "\n→ Try with institutional proxy: "
+                                f"fetch_fulltext(doi=\"{doi}\", use_proxy=true)\n"
+                            )
+                        elif not config.gost_proxy_url:
+                            _hints.append(
+                                "\n→ No institutional proxy configured. If you have institutional access, "
+                                "configure GOST_PROXY_URL in .env.\n"
                             )
 
-                            if html and not extraction:
-                                _hints.append(
-                                    "\n\nNote: The publisher page was reached but the full article text was not "
-                                    "available — likely behind a paywall. Only the abstract could be accessed.\n"
-                                )
+                        _hints.append(f"→ Check available URLs: find_pdf_urls(doi=\"{doi}\")\n")
+                        _hints.append(f"→ Verify metadata: get_paper(identifier=\"{doi}\")\n")
+                        _hints.append(
+                            f"\n**Ask the user to:**\n"
+                            f"1. Open {doi_url} in their browser and download the PDF\n"
+                            f"2. Save it to Zotero, or attach the PDF to this conversation\n"
+                            f"\nOnce available, re-run this request."
+                        )
 
-                            _rejected = _current_ctx().rejections
-                            if _rejected:
-                                _lines = "".join(
-                                    f"  - {r['source']}: found '{(r.get('found_title') or 'unknown document')[:120]}' "
-                                    f"({r['reason']})\n"
-                                    for r in _rejected
-                                )
-                                _hints.insert(0, (
-                                    "\nidentity_mismatch: these sources returned a different work and were "
-                                    "rejected rather than returned under this DOI:\n" + _lines
-                                ))
-                            _fb_hint = _fallback_failure_hint(_fb_candidates)
-                            if _fb_hint:
-                                _hints.insert(0, _fb_hint)
-                            _sources_str = ", ".join(sources_tried) or "none found"
-                            result = FetchedArticle(
-                                doi=doi,
-                                text="",
-                                source="",
-                                error=f"Could not retrieve full text for DOI: {doi}\nSources tried: {_sources_str}",
-                                failure_hints=_hints,
-                                attempted_sources=sources_tried,
+                        if html and not extraction:
+                            _hints.append(
+                                "\n\nNote: The publisher page was reached but the full article text was not "
+                                "available — likely behind a paywall. Only the abstract could be accessed.\n"
                             )
-    finally:
-        # Cleanup: remove the lock if nobody else is waiting on it
-        async with _doi_locks_lock:
-            if doi in _doi_locks and not _doi_locks[doi].locked():
-                del _doi_locks[doi]
+
+                        _rejected = _current_ctx().rejections
+                        if _rejected:
+                            _lines = "".join(
+                                f"  - {r['source']}: found '{(r.get('found_title') or 'unknown document')[:120]}' "
+                                f"({r['reason']})\n"
+                                for r in _rejected
+                            )
+                            _hints.insert(0, (
+                                "\nidentity_mismatch: these sources returned a different work and were "
+                                "rejected rather than returned under this DOI:\n" + _lines
+                            ))
+                        _fb_hint = _fallback_failure_hint(_fb_candidates)
+                        if _fb_hint:
+                            _hints.insert(0, _fb_hint)
+                        _sources_str = ", ".join(sources_tried) or "none found"
+                        result = FetchedArticle(
+                            doi=doi,
+                            text="",
+                            source="",
+                            error=f"Could not retrieve full text for DOI: {doi}\nSources tried: {_sources_str}",
+                            failure_hints=_hints,
+                            attempted_sources=sources_tried,
+                        )
 
     return result
 
@@ -2909,7 +2900,7 @@ async def _whole_volume_fallback(
 async def fetch_article(
     identifier: ArticleId, mode="sections", section=None, range_start=None,
     range_end=None, use_proxy=False, pages=None, source="auto", _original_ssrn_doi=None,
-    fallback_file=None,
+    fallback_file=None, expected_content_hash=None,
 ) -> FetchedArticle:
     """Normal retrieval, with a durable desktop fallback for unavailable text."""
     resolved_via = ""
@@ -2952,6 +2943,9 @@ async def fetch_article(
     finally:
         pdf_fetcher.attempt_log.reset(attempts_token)
         _ctx.reset(token)
+    if expected_content_hash and mode == "range" and (result.metadata or {}).get("content_hash") != expected_content_hash:
+        return FetchedArticle(doi=result.doi, error="text_changed: this passage refers to an older extraction. Repeat semantic_search_zotero or search_in_article to obtain current offsets.",
+                              metadata=result.metadata)
     if result.error and attempts and not result.source:
         lines = "".join(f"  - {a['url'][:140]} [{a['via']}]: {a['result']}\n" for a in attempts[-12:])
         result.failure_hints = list(result.failure_hints) + [

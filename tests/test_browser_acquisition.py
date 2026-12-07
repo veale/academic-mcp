@@ -30,13 +30,14 @@ async def test_parallel_requests_coalesce_and_reopen_durably():
     assert "lease" not in reread
 
 
-async def test_pause_blocks_other_work_and_local_resume_retains_lease():
+async def test_pause_preserves_its_worker_and_other_workers_continue():
     first = await job()
     await acquisition.request_acquisition("10.1234/second")
     claimed = await acquisition.claim("imac")
     assert claimed["id"] == first["id"]
     await acquisition.report(first["id"], claimed["lease"], "needs_login", "Complete sign-in")
-    assert await acquisition.claim("other") is None
+    other = await acquisition.claim("other")
+    assert other["doi"] == "10.1234/second"
     recovered = await acquisition.claim("imac")
     assert recovered["state"] == "needs_login"
     assert recovered["lease"] == claimed["lease"]
@@ -51,6 +52,21 @@ async def test_cancel_invalidates_upload_and_report():
     with pytest.raises(ValueError, match="lease"):
         await acquisition.report(j["id"], c["lease"], "complete")
     assert (await acquisition.status(j["id"]))["state"] == "cancelled"
+
+
+async def test_defer_preserves_request_frees_worker_and_invalidates_old_upload():
+    first = await job()
+    second = await acquisition.request_acquisition("10.1234/second")
+    owner = await acquisition.claim("imac")
+    await acquisition.report(first["id"], owner["lease"], "needs_review", "Check this important file")
+    await acquisition.control(first["id"], "defer")
+    assert (await job())["id"] == first["id"]  # A repeated request does not duplicate it.
+    assert (await acquisition.claim("imac"))["id"] == second["id"]
+    with pytest.raises(ValueError, match="lease"):
+        await acquisition.report(first["id"], owner["lease"], "complete")
+    await acquisition.control(first["id"], "resume")
+    resumed = await acquisition.claim("other")
+    assert resumed["id"] == first["id"] and resumed["lease"] != owner["lease"]
 
 
 async def test_expired_lease_is_reassigned_and_old_worker_rejected():
@@ -168,14 +184,14 @@ async def test_remote_resume_and_retry_are_bounded():
     assert state["state"] == "failed"
 
 
-async def test_status_exposes_paused_blocker_outside_recent_page():
+async def test_status_keeps_old_pending_jobs_visible():
     first = await job()
     claimed = await acquisition.claim("imac")
     await acquisition.report(first["id"], claimed["lease"], "needs_login", "Institutional sign-in required")
     for index in range(31):
         await acquisition.request_acquisition(f"10.1234/queued-{index}")
     snapshot = await acquisition.status()
-    assert first["id"] not in {j["id"] for j in snapshot["jobs"]}
+    assert first["id"] in {j["id"] for j in snapshot["jobs"]}
     assert snapshot["blocked_by"][0]["id"] == first["id"]
     assert snapshot["blocked_by"][0]["message"] == "Institutional sign-in required"
     assert "lease" not in snapshot["blocked_by"][0]

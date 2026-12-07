@@ -60,6 +60,17 @@ def test_recovered_login_is_preserved_until_explicit_resume(worker):
     assert worker.calls == []
 
 
+def test_new_lease_after_defer_does_not_inherit_previous_pause(worker):
+    worker.active = "deferred-job"
+    worker.browser.waiting_for_login = True
+    worker.browser.pause_reason = "Review the previous article"
+    worker.upload = lambda *args: {"content_ready": True, "html_received": True}
+    worker.download_pdf = lambda url, referrer, path: path.write_bytes(b"%PDF-1.4 test")
+    worker.acquire(job())
+    assert not worker.browser.waiting_for_login
+    assert worker.reports[-1][0] == "complete"
+
+
 def test_recovered_paused_job_restores_a_blank_tab_once(worker):
     navigations = []
     worker.browser.article.url = "about:blank"

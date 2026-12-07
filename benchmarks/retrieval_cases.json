@@ -1,0 +1,12 @@
+[
+  {"id":"known-item","kind":"search","query":"Algorithmic Accountability Public Reason Binns","expected_dois":["10.1007/s13347-017-0263-5"],"limit":10},
+  {"id":"broad-discovery","kind":"search","query":"algorithmic accountability","semantic_query":"How is accountability distributed across the actors that produce and use algorithmic systems?","expected_dois":["10.1145/3593013.3594073"],"limit":10},
+  {"id":"law-without-doi","kind":"search","query":"How Qualified Immunity Fails","domain_hint":"law","expected_title":"How Qualified Immunity Fails","limit":10},
+  {"id":"impossible-venue","kind":"search","query":"algorithmic accountability","source":"semantic_scholar","venue":"THIS_JOURNAL_DOES_NOT_EXIST_AUDIT","expect_empty":true,"limit":3},
+  {"id":"article-navigation","kind":"fetch","doi":"10.1145/3593013.3594073","expected_title":"Understanding accountability in algorithmic supply chains"},
+  {"id":"whole-book","kind":"fetch","isbn":"9780198818748","manual_review":true},
+  {"id":"publisher-access","kind":"fetch","doi":"10.1145/3292500.3330701","expected_title":"Optuna: A Next-generation Hyperparameter Optimization Framework"},
+  {"id":"cached-passages","kind":"passage","doi":"10.1145/3593013.3594073","query":"accountability"},
+  {"id":"scanned-text-quality","kind":"fetch","doi":"10.2307/837500","manual_review":true,"note":"Inspect identity and OCR warnings; never count a wrong-document rejection as successful full text."},
+  {"id":"wrong-review-identity","kind":"identity","doi":"10.2307/837500","title":"Current Legal Problems 1952","text":"Current Legal Problems 1952\nThe Cambridge Law Journal\nA discussion of the reviewed book.\nhttps://doi.org/10.1017/S0008197300006632 Published online by Cambridge University Press","expected_status":"mismatch"}
+]

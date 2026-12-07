@@ -12,6 +12,15 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 
 @pytest.fixture(autouse=True)
+def isolated_research_jobs(monkeypatch):
+    """No background outcomes or loop-bound semaphores cross test cases."""
+    from academic_mcp.core import fetch_jobs
+    monkeypatch.setattr(fetch_jobs, "_jobs", {})
+    monkeypatch.setattr(fetch_jobs, "_progress", {})
+    monkeypatch.setattr(fetch_jobs, "_semaphore", None)
+
+
+@pytest.fixture(autouse=True)
 def clear_field_ids_cache():
     """Clear the _field_ids cache between tests to ensure isolation."""
     from academic_mcp import zotero_sqlite

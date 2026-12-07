@@ -1569,6 +1569,61 @@ docker run -p 23119:23119 -p 3000:3000 -v ./zotero-data:/config lscr.io/linuxser
 
 ## Testing from the Terminal
 
+### Retrieval reliability and client tool definitions
+
+`FETCH_RESPONSE_WAIT_SECONDS` (default 25) limits the wait for an individual
+MCP or web reader response, **not** the acquisition itself. When a publisher
+takes longer, the server returns a pending response and keeps working through
+all configured sources. Repeat the same tool call to collect its result; the
+web reader polls automatically. Set this variable to `0` to wait until the
+retrieval finishes. Batch calls use `BATCH_FETCH_WAIT_SECONDS` (default 20).
+The former `ARTICLE_FETCH_TIMEOUT_SECONDS` whole-retrieval cutoff is no longer
+used. Network operation and isolated parser limits still recover from stuck
+connections/processes. Jobs live in the server process; a server restart loses
+pending work, while completed article caches and the desktop queue persist.
+Searches use `SEARCH_RESPONSE_WAIT_SECONDS` (default 25, `0` to wait fully):
+the complete multi-source search continues after a pending response, and an
+identical call collects its results. The web search page polls automatically.
+
+Desktop acquisition runs one browser job per worker. A paused sign-in or
+review holds that worker's page, while other workers can proceed. In the web
+Status page, or with `browser_acquisition(action='defer', id='...')`, defer a
+paused request to release its worker without losing the request. Resume it
+later to acquire a fresh page. Deferred requests remain visible and repeated
+requests reuse them. Deferring invalidates the old lease, so an old page cannot
+upload content into a reassigned job.
+
+The authoritative tool definitions are `server.TOOLS`. Export the complete
+contract (including optional tools) with:
+
+```bash
+uv run python -m academic_mcp.tool_contract
+uv run python -m academic_mcp.tool_contract --check
+uv run python -m academic_mcp.tool_contract --against client-tools.json
+```
+
+`deploy/tool-contract.json` is checked in and verified before images can be
+published. Refresh/re-register the connection in clients that cache discovery
+after a schema release; changing this repository cannot invalidate a client's
+already-loaded definitions. Authenticated `GET /webapp/api/tool-contract`
+returns the enabled tools and a contract fingerprint for deployment checks.
+
+The retrieval benchmark records known-item recall/rank, source timings,
+document identity, section availability, passage offsets and OCR warnings:
+
+```bash
+uv run python -m academic_mcp.retrieval_benchmark --output /tmp/retrieval-offline.json
+# Run inside a configured server environment for library-specific/live results.
+uv run python -m academic_mcp.retrieval_benchmark --live --output /tmp/retrieval-live.json
+```
+
+Cases live in `benchmarks/retrieval_cases.json`. Live cases may take several
+minutes and populate document caches; the standalone benchmark disables
+automatic Zotero imports, prewarming and desktop handoffs. Some book/scan
+cases require manual review; their retrieval success alone is not a quality
+judgement. Compare reports from the same library/configuration and note
+whether caches were cold or warm.
+
 All tool handlers are importable Python functions, so you can exercise the server directly without running the MCP transport layer. These one-liners are useful for testing a new DOI, debugging extraction, or verifying configuration.
 
 Substitute your own DOIs throughout.

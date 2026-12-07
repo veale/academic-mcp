@@ -199,6 +199,7 @@ export function ArticlePage() {
     queryFn: () => fetchArticleMeta({ doi, zotero_key, url, isbn, ref, document: isDocument }),
     enabled: !!identifier,
     staleTime: 30 * 60_000,
+    refetchInterval: query => query.state.data?.pending ? 3000 : false,
   })
   const meta = metaQ.data
   const elapsed = useElapsed(metaQ.isLoading)
@@ -237,7 +238,10 @@ export function ArticlePage() {
     queryFn: () => fetchHighlights(meta!.cache_key, q!, 20, zotero_key),
     enabled: !!(meta?.cache_key && q),
   })
-  const highlights: HighlightChunk[] = useMemo(() => hl.data?.chunks ?? [], [hl.data])
+  const highlights: HighlightChunk[] = useMemo(() => {
+    if (viewer === 'txt' && articleText?.content_hash && hl.data?.content_hash !== articleText.content_hash) return []
+    return hl.data?.chunks ?? []
+  }, [hl.data, articleText, viewer])
   const pageDimensions = hl.data?.page_dimensions ?? {}
 
   const goToChunk = useCallback(
@@ -324,6 +328,17 @@ export function ArticlePage() {
         <NavBar />
         <hr />
         <p className="error">The server could not fetch {identifier}: {String(metaQ.error)}</p>
+      </div>
+    )
+  }
+
+  if (meta.pending) {
+    return (
+      <div className="page">
+        <NavBar />
+        <hr />
+        <p className="busy">Still fetching {identifier}. {meta.fetch_job?.message}.</p>
+        <p>The retrieval continues in the background. This page checks for the result automatically; you can return later.</p>
       </div>
     )
   }

@@ -1,0 +1,1453 @@
+{
+  "tools": [
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Search academic literature and return citation-ready results. OpenAI-compatible read-only search tool; call fetch with a result id to retrieve its full text.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "query": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "search",
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "results": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "title",
+                "url"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "results"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Fetch the complete text and metadata for an id returned by search.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "name": "fetch",
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "text": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "text",
+          "url"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Search for academic papers across Zotero, Semantic Scholar, OpenAlex and Dimensions. Returns metadata, abstracts, and retrieval options.\n\nDIMENSIONS (when configured) adds its title/abstract hits to the pool and, for every paper with a DOI, its field citation ratio (FCR: citations relative to the field-and-year average, 1 = average), recent citations and retraction flag. A high FCR gives a small ranking boost among near-equally relevant papers; retracted papers are marked and sink. To find papers by what their FULL TEXT says (a phrase, a provision, a concept used in the body), use search_publication_text instead.\n\nLEGAL RESEARCH: law reviews mostly have no DOI and rank poorly in general sources. Clearly legal queries (case names, '... Act 2010', 'judicial review', 'tort', 'law review') switch on law mode automatically; pass domain_hint='law' to force it for any legal topic the wording does not give away, or domain_hint='general' to turn it off.\n\nRESULT LAYOUT: By default results come back as TWO parallel lists — 'LOCAL RESULTS' already in your Zotero library, and 'EXTERNAL RESULTS' with any in-library DOIs removed (deduplicated). This keeps locally-held papers from crowding out material that only exists externally. Set exclude_local=true to skip the local library entirely and get an external-only list when you specifically need to find what you don't already have.\n\nQUERY TIPS: This tool runs TWO retrieval pipelines that reward different phrasings, so give each its own form via two parameters:\n• query — KEYWORDS for the lexical sources (Semantic Scholar, OpenAlex, Zotero, Primo). A few precise technical terms. Adding prose here only dilutes term matching. Example: 'magnetoreception honeybee navigation geomagnetic'.\n• semantic_query — the NATURAL-LANGUAGE question/intent for the local embedding index + cross-encoder reranker (which also reranks the whole merged pool). A full sentence works best here. Example: 'how do honeybees use the geomagnetic field to orient during navigation?'.\nsemantic_query also accepts a LIST of paraphrases or sub-questions — the local index is fanned out across all of them and fused, which materially improves recall for broad or ambiguous topics (e.g. a literature review). Use 2–4 genuinely distinct angles, not trivial reworordings. If you omit semantic_query, query is used for both pipelines (still works, but keyword-soup scores relevance worse). Use author:LastName in query to search by author.\n\nNEXT STEP: Pass the DOIs from results to batch_sections to survey the structure of multiple papers at once, or fetch_fulltext(mode='sections') for a single paper. Results without a DOI show a url field — pass that to fetch_fulltext(url=...) to retrieve theses, reports, and working papers.\n\nFOUND A KEY PAPER? Use get_citations(doi) to find papers that build on it, or get_references(doi) to find its foundations. This is often more productive than running more keyword searches — ESPECIALLY when the paper is more than a year old, since any follow-on work will already cite it. Two strong patterns: (1) call get_citations(doi) with no keywords to see everything that built on it, or (2) call get_citations(doi, keywords='...') with BROADER/less-specific terms than your original query — this uses the seed paper as a topical scope and often surfaces adjacent work that keyword search missed.\n\nWIDENING A SEARCH: When the keyword results feel saturated, pick the most relevant seed(s) and call get_citations with exclude_dois=[all DOIs from this result set, plus the seed itself] so every returned paper is FRESH.\n\nBOOKS & CHAPTERS: Results tagged [BOOK] or [CHAPTER] support an extra navigation step — get_book_chapters(doi=...) drills down from a book to its chapters, or up from a chapter to its siblings. For book chapters, prefer this over fetching the book as a single PDF.\n\nLAW MODE adds four law-specific searches: OpenAlex restricted to its Law subfield, HeinOnline's Law Journal Library (through the institutional proxy), CORE's harvest of law-school repositories (Digital Commons, usually with an open PDF), and Primo constrained to law journals. Hits without a DOI show an OpenAlex id or URL to follow up with.\n\nTHESES: ProQuest Dissertations & Theses Global is searched too (through the institutional proxy). Theses are tagged [THESIS] and limited to a few of the external results (1 in 5, 3 in 10) so they do not crowd out published work, unless the query mentions theses or dissertations or source='proquest'. Read one with fetch_fulltext(url=...) on its ProQuest URL; save_to_zotero=true saves it as a Zotero thesis (university, degree, pages, advisor) with the PDF.\n\nPOLICY & GREY LITERATURE: these sources hold scholarly work only. For government, parliamentary, IGO (OECD, WHO, World Bank, UN) and think-tank publications use search_policy, or set include_policy=true here to add a separate list of matching policy documents from Overton. Papers shown are also marked with how many policy documents cite them (policy_counts).\n\nSlow searches may return a pending response while every source continues. Repeat the identical call to collect the complete results; a pending response is not an empty search.",
+      "inputSchema": {
+        "properties": {
+          "diagnostics": {
+            "default": false,
+            "description": "Append a footer showing per-source latency and hit counts. Use when a search feels slow and you want to know which source is responsible.",
+            "type": "boolean"
+          },
+          "domain_hint": {
+            "default": "auto",
+            "description": "'auto' (default) switches law mode on when the query is clearly legal (a case name, an Act, 'judicial review', 'tort', 'law review' ...) and says so in the output. 'law' forces it: OpenAlex's Law subfield, HeinOnline, CORE's law-school repositories and Primo law journals are added. Use it for legal scholarship whose wording does not look legal. 'general' turns law mode off.",
+            "enum": [
+              "auto",
+              "law",
+              "general"
+            ],
+            "type": "string"
+          },
+          "end_year": {
+            "description": "Filter results to papers published on or before this year (e.g. 2024). Optional.",
+            "type": "integer"
+          },
+          "exclude_local": {
+            "default": false,
+            "description": "Drop everything already in your Zotero library. The Zotero lexical + semantic fetchers are skipped and any external hit whose DOI is already in the library is removed, leaving an external-only list. Use this when you specifically need to discover material that is NOT in your collection. Default false — which returns TWO parallel lists instead: one of local (in-Zotero) results and one of external results with the in-library DOIs removed, so locally-held papers can't crowd out external-only material.",
+            "type": "boolean"
+          },
+          "include_policy": {
+            "default": false,
+            "description": "Also search Overton's policy-document index (government, parliament, IGO and think-tank publications) and show the top matches as a separate POLICY DOCUMENTS list after the papers. They are not mixed into the paper ranking. Use when the question concerns policy, regulation or how research is used in practice. Default false; needs OVERTON_API_KEY.",
+            "type": "boolean"
+          },
+          "include_scite": {
+            "default": false,
+            "description": "When true, enrich results with Scite tallies and apply a small ranking penalty for retraction/correction notices.",
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 5,
+            "description": "Max results per source (default 5, max 20)",
+            "type": "integer"
+          },
+          "policy_counts": {
+            "default": true,
+            "description": "Mark each paper shown with how many policy documents cite it (Overton; one batched lookup, adds ~2-4 s). Default true when Overton is configured; false skips it.",
+            "type": "boolean"
+          },
+          "query": {
+            "description": "LEXICAL recall query — a few precise technical keywords sent to the keyword/inverted-index sources (Semantic Scholar, OpenAlex, Zotero, Primo). Keep it terse; prose dilutes term matching. Example: 'magnetoreception honeybee navigation geomagnetic'. When semantic_query is omitted, this string also drives the semantic pipeline. Use author:LastName to search by author.",
+            "type": "string"
+          },
+          "semantic": {
+            "default": true,
+            "description": "Blend semantic search hits from your Zotero index (ChromaDB + cross-encoder rerank) with the lexical sources. Runs in parallel with the API calls. Default true; set false to skip. Disable globally with SEMANTIC_DEFAULT_ON=false.",
+            "type": "boolean"
+          },
+          "semantic_query": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ],
+            "description": "NATURAL-LANGUAGE intent for the semantic pipeline (local ChromaDB embeddings + cross-encoder reranker). A full question or descriptive sentence scores far better here than keywords. Example: 'how do honeybees use the geomagnetic field to orient during navigation?'. May be a LIST of 2–4 distinct paraphrases or sub-questions — the local index is searched for each and the results are fused via reciprocal-rank fusion, improving recall on broad topics. External APIs still receive only the single keyword `query` (to respect their rate limits). Optional; defaults to `query`."
+          },
+          "source": {
+            "default": "all",
+            "description": "Which sources to search. 'all' (default) searches Zotero (lexical + semantic) + Semantic Scholar + OpenAlex + Primo (if configured) + ProQuest theses (if the institutional proxy is set) and deduplicates. 'zotero' searches your library lexically; 'semantic_zotero' searches it via embeddings + cross-encoder rerank. 'primo' searches your institution's Ex Libris catalogue. 'proquest' searches only ProQuest Dissertations & Theses, with no cap on theses. 'dimensions' searches only Dimensions' titles and abstracts (it is part of 'all' when configured).",
+            "enum": [
+              "all",
+              "semantic_scholar",
+              "openalex",
+              "dimensions",
+              "zotero",
+              "semantic_zotero",
+              "primo",
+              "proquest"
+            ],
+            "type": "string"
+          },
+          "start_year": {
+            "description": "Filter results to papers published on or after this year (e.g. 2020). Optional.",
+            "type": "integer"
+          },
+          "venue": {
+            "description": "Filter results by publication venue name (e.g. 'Nature', 'NeurIPS'). Applied consistently after merging all sources. Unknown venues return no matches rather than widening the search.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "search_papers"
+    },
+    {
+      "description": "Get detailed metadata for a single paper by DOI. Returns title, abstract, authors, citations, venue, Zotero status, and a preview snippet. Also tells you what retrieval options are available for getting the full text.\n\nTo explore the citation network: get_citations(doi) for papers that cite this one, get_references(doi) for papers it cites.\n\nWhen Overton is configured the output ends with the paper's POLICY UPTAKE: how many policy documents cite it, from where, with a few examples.",
+      "inputSchema": {
+        "properties": {
+          "identifier": {
+            "description": "DOI (e.g. '10.1234/example') or Semantic Scholar paper ID.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "identifier"
+        ],
+        "type": "object"
+      },
+      "name": "get_paper"
+    },
+    {
+      "description": "Find papers that CITE a given work (forward citations — its academic 'children'). Use this to trace how a paper's ideas have been developed, applied, critiqued, or extended by later research.\n\n⭐ EXPANSION TOOL: When you find a highly relevant paper via search_papers or get_paper — especially one more than a year old — call this to discover the research that built on it. This is usually MORE productive than re-running keyword search, because citing papers are topically anchored to the seed.\n\nTIP: When filtering with keywords here, use BROADER/less-specific terms than your original search query. The seed paper already scopes the topic, so you want the filter to widen — not narrow — what you find (e.g. if the original search was 'transformer attention long-context retrieval', filter citations with just 'retrieval' or 'long context' to surface adjacent work).\n\nCombined with get_references, this lets you map the full citation neighbourhood of a key paper.\n\nOptional keyword filtering narrows large citation lists to a subtopic (e.g. only citations that discuss 'neural networks').\n\nResults include DOIs — pass them to batch_sections to survey structure, or fetch_fulltext to read specific papers.\n\nSorted by citation count (most-cited first) to surface influential work.\n\nSOURCES: OpenAlex and, when configured, Dimensions — merged into one list and deduplicated (preprint and published versions are one row). Dimensions adds citers OpenAlex misses, mostly book chapters, monographs and preprints. Each row says which graph(s) list it.\n\nFULL-TEXT FILTER: keywords_in='full_text' keeps the citing works whose FULL TEXT matches the keywords (Dimensions only) — e.g. works citing a paper that also discuss \"Article 22\" in their body. keywords may then use \"exact phrases\", AND/OR/NOT and \"near words\"~10.\n\nScholarly citers only. When Overton is configured, each listed paper is marked with how many policy documents cite it, and a footer summarises the seed paper's own policy citations; search_policy(cites_doi=...) lists them with the citing passage.",
+      "inputSchema": {
+        "properties": {
+          "doi": {
+            "description": "DOI of the paper whose citations you want to find. Omit for works with no DOI (common for law reviews) and pass openalex_id instead.",
+            "type": "string"
+          },
+          "end_year": {
+            "description": "Only include citations up to this year (e.g. 2024).",
+            "type": "integer"
+          },
+          "exclude_dois": {
+            "description": "Optional list of DOIs to filter out of the results. Use this when widening a search via citations — pass the DOIs you've already seen (from your earlier search_papers results, and ideally the seed DOI itself) so every result here is FRESH. Matching is case-insensitive and tolerates 'https://doi.org/' prefixes.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "keywords": {
+            "description": "Optional keyword filter to narrow citations to a subtopic. Example: 'machine learning' to find only ML-related citing papers. Omit to get all citations.",
+            "type": "string"
+          },
+          "keywords_in": {
+            "default": "title_abstract",
+            "description": "Where keywords must match: 'title_abstract' (default; OpenAlex and Dimensions) or 'full_text' — the citing work's whole text (Dimensions only).",
+            "enum": [
+              "title_abstract",
+              "full_text"
+            ],
+            "type": "string"
+          },
+          "limit": {
+            "default": 25,
+            "description": "Max results (default 25, max 50). High-citation papers may have thousands of citers — use keywords to focus.",
+            "type": "integer"
+          },
+          "openalex_id": {
+            "description": "Optional OpenAlex Work ID (e.g. 'W2741809807'). If provided, skips the DOI-to-ID resolution step (faster). You can find this in OpenAlex search results or prior citation tool output. If omitted, the DOI is resolved automatically.",
+            "type": "string"
+          },
+          "start_year": {
+            "description": "Only include citations from this year onward (e.g. 2020).",
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "get_citations"
+    },
+    {
+      "description": "Find papers CITED BY a given work (backward references — its academic 'parents'). Use this to understand the intellectual foundations and prior work that a paper builds upon.\n\n⭐ EXPANSION TOOL: When you find a highly relevant paper, call this to discover the foundational works in its reference list. This is especially useful for literature reviews, understanding theoretical lineage, and finding seminal papers.\n\nOptional keyword filtering narrows the reference list to a subtopic.\n\nResults include DOIs — pass them to batch_sections to survey structure, or fetch_fulltext to read specific papers.\n\nSorted by citation count (most-cited first) to surface foundational work.\n\nSOURCES: OpenAlex and, when configured, Dimensions, merged and deduplicated.",
+      "inputSchema": {
+        "properties": {
+          "doi": {
+            "description": "DOI of the paper whose references you want to find. Omit for works with no DOI (common for law reviews) and pass openalex_id instead.",
+            "type": "string"
+          },
+          "end_year": {
+            "description": "Only include references up to this year.",
+            "type": "integer"
+          },
+          "exclude_dois": {
+            "description": "Optional list of DOIs to filter out of the results — useful for skipping papers you've already seen when widening a search.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "keywords": {
+            "description": "Optional keyword filter to narrow references to a subtopic. Example: 'randomised controlled trial' to find only RCT references. Omit to get all references.",
+            "type": "string"
+          },
+          "limit": {
+            "default": 25,
+            "description": "Max results (default 25, max 50).",
+            "type": "integer"
+          },
+          "openalex_id": {
+            "description": "Optional OpenAlex Work ID (e.g. 'W2741809807'). If provided, skips the DOI-to-ID resolution step (faster). If omitted, the DOI is resolved automatically.",
+            "type": "string"
+          },
+          "start_year": {
+            "description": "Only include references from this year onward.",
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "get_references"
+    },
+    {
+      "description": "Get BOTH forward citations AND backward references for a paper in one call. Fires both requests concurrently for speed. Use this when you want the full citation neighbourhood of a key paper.\n\nSupports keyword filtering (applied to both directions) and year ranges to keep results focused. Without keywords, highly-cited papers may return very broad results — use keywords to narrow to your subtopic.\n\nReturns two sections: papers that cite this work (children) and papers this work cites (parents). All results include DOIs for further exploration.",
+      "inputSchema": {
+        "properties": {
+          "doi": {
+            "description": "DOI of the paper to explore. Omit for works with no DOI (common for law reviews) and pass openalex_id instead.",
+            "type": "string"
+          },
+          "end_year": {
+            "description": "Only include papers up to this year.",
+            "type": "integer"
+          },
+          "exclude_dois": {
+            "description": "Optional list of DOIs to filter out of BOTH directions — useful for skipping papers you've already seen when widening a search.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "keywords": {
+            "description": "Optional keyword filter applied to BOTH directions. Narrows citations and references to a subtopic. Example: 'regulatory compliance' to find only compliance-related neighbours.",
+            "type": "string"
+          },
+          "limit": {
+            "default": 10,
+            "description": "Max results per direction (default 10, max 25).",
+            "type": "integer"
+          },
+          "openalex_id": {
+            "description": "Optional OpenAlex Work ID. If provided, skips the DOI-to-ID resolution — and since this tool makes two concurrent requests, providing it avoids the resolution being done twice.",
+            "type": "string"
+          },
+          "start_year": {
+            "description": "Only include papers from this year onward.",
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "get_citation_tree"
+    },
+    {
+      "description": "List the chapters of an edited volume or monograph. Use this to DRILL DOWN from a book DOI into its individual chapters (each chapter usually has its own DOI and can be fetched independently — far more useful than trying to fetch the whole book PDF, which publishers often don't host). Equally, use it to DRILL UP from a chapter DOI to see its sibling chapters — a strong way to discover topically-related work that keyword search tends to miss.\n\nINPUT: pass either a `doi` (of the book OR any of its chapters) or an `isbn`. The tool resolves the DOI via Crossref, extracts the ISBN/container-title, and lists all sibling chapters.\n\nOptional `keywords` narrows to chapters matching those terms — useful for edited handbooks where only a subset of chapters is relevant.\n\nResults include chapter DOIs, authors, page ranges, and Zotero status. Pass DOIs to fetch_fulltext or batch_sections to read specific chapters.\n\nLIMITATION: Crossref chapter-of-book coverage is patchy — recent academic volumes (Springer, Routledge, OUP, CUP) usually have per-chapter DOIs; older monographs and trade books often don't. If no chapters come back, the book likely isn't registered at the chapter level.",
+      "inputSchema": {
+        "properties": {
+          "doi": {
+            "description": "DOI of either the book itself OR one of its chapters. Either doi or isbn must be provided.",
+            "type": "string"
+          },
+          "isbn": {
+            "description": "ISBN of the book (dashes tolerated). Use when you have the ISBN but no DOI, or to bypass DOI resolution.",
+            "type": "string"
+          },
+          "keywords": {
+            "description": "Optional keyword filter — narrows to chapters whose bibliographic metadata matches these terms.",
+            "type": "string"
+          },
+          "limit": {
+            "default": 50,
+            "description": "Max chapters to return (default 50, max 100).",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "get_book_chapters"
+    },
+    {
+      "description": "Get the full text of a paper for analysis. Checks Zotero first, then tries open-access sources, stealth browser, and institutional proxy. After the first fetch, text is cached locally — subsequent calls are instant.\n\nSimplest: pass ref= with whatever you have (DOI, ISBN, Zotero key, citekey, URL, SSRN/arXiv id, or title + author). Also accepts any of: doi, isbn (a whole BOOK by ISBN-10 or ISBN-13 — search results show ISBNs for books and chapters), zotero_key (for Zotero-only items without a DOI), or url (for items visible on the web but without a DOI — typical for theses, reports, working papers, institutional documents). When multiple are provided, DOI wins. search_papers results now include a url field when no DOI is available.\n\nBOOKS: fetch_fulltext(isbn=...) reads the library copy first, then open-access copies of the book (via its DOI), then — if configured — a last-resort fallback service; the long text is navigable with sections/search_in_article like any article. A chapter (or proceedings paper) DOI that cannot be read on its own falls back to the WHOLE BOOK by its ISBN — library copy, the book's DOI through the open-access pipeline, Google Books, then the fallback service — returned flagged whole_volume with the chapter's title and printed pages, and cached as 'isbn:<13 digits>' (never under the chapter DOI).\n\nDEFAULT WORKFLOW (mode='sections' — the default):\n1. Call with no mode argument — returns headings with TF-IDF keywords revealing what each section discusses.\n2. Call with mode='section' and the heading you need, OR use search_in_article to find specific terms.\n3. Use mode='range' with character offsets from sections or search results to read specific passages.\n\nUse mode='full' ONLY when you genuinely need the entire text (e.g. summarising a short paper end-to-end). For specific questions, sections → search → range is far more efficient.\n\nFor multiple papers, use batch_sections instead — it fetches and surveys them all in parallel.\n\nWHEN SECTIONS ARE POOR: If mode='sections' returns very few sections (≤2) or the section keywords look uninformative, the cached source may be a poorly-structured PDF. Try source='html' to fetch a fresh copy of the publisher's article page via the stealth browser — HTML articles often have better section structure. The HTML result replaces the cache only if it has >1500 words and at least 3 parsed sections.\n\nSlow retrieval may return a pending response. Acquisition continues through all configured sources; repeat the identical call to collect the result. The response wait never cancels retrieval.",
+      "inputSchema": {
+        "properties": {
+          "doi": {
+            "description": "DOI of the paper (from search_papers results)",
+            "type": "string"
+          },
+          "expected_content_hash": {
+            "description": "Text revision returned by semantic search. With range mode, rejects stale offsets so you can search again against the current extraction.",
+            "type": "string"
+          },
+          "fallback_file": {
+            "description": "MD5 of a specific file listed by fallback_lookup, with doi or isbn: read that copy instead of the automatically chosen one (another edition, format or scan). Replaces the cached text for that identifier.",
+            "type": "string"
+          },
+          "isbn": {
+            "description": "ISBN-10 or ISBN-13 of a book (hyphens tolerated). Reads the whole book: Zotero copy first, then open-access copies, then the fallback service.",
+            "type": "string"
+          },
+          "mode": {
+            "default": "sections",
+            "description": "What to return. 'sections' — CALL THIS FIRST (the default) — lists headings with TF-IDF keywords showing what each section discusses; large gaps are automatically filled with keyword-labelled navigation chunks. 'section' — returns a specific section by name (fuzzy-matched). 'preview' — abstract + first paragraph of each section. 'range' — character slice using range_start/range_end from the offsets in sections output or search_in_article results. 'full' — returns everything (often 50,000+ chars for journal articles).",
+            "enum": [
+              "full",
+              "sections",
+              "preview",
+              "section",
+              "range"
+            ],
+            "type": "string"
+          },
+          "pages": {
+            "description": "Optional page range for PDF sources, e.g. '1-5'. Default: all.",
+            "type": "string"
+          },
+          "range_end": {
+            "description": "End character offset, exclusive (used with mode='range').",
+            "type": "integer"
+          },
+          "range_start": {
+            "description": "Start character offset (used with mode='range').",
+            "type": "integer"
+          },
+          "ref": {
+            "description": "Any identifier for the work, resolved against the Zotero library first: a DOI (any case, doi: or doi.org form), Zotero item key, zotero:// link, Better BibTeX citekey, URL, SSRN id ('SSRN 3867634'), arXiv id ('2501.01234'), or a title, optionally with the first author's surname and year ('Making Standards Stick Sandholtz 2012'), or an ISBN ('ISBN 978-0-19-881874-9'). When several different library items match a title, they are listed with their keys instead of guessing. Use this OR doi/zotero_key/url.",
+            "type": "string"
+          },
+          "save_to_zotero": {
+            "default": false,
+            "description": "HeinOnline and ProQuest URLs only: after reading, save the work to Zotero with the PDF that was read attached. A HeinOnline article is saved as a journal article (journal, volume, issue, pages, Bluebook cite in Extra); a ProQuest thesis as a thesis (university, degree, place, date, pages, advisor, thesis number). Skipped when the library already has it or the text failed the identity check.",
+            "type": "boolean"
+          },
+          "section": {
+            "description": "Section name to retrieve (used with mode='section'). Fuzzy-matched against headings, e.g. 'introduction' or 'methods'.",
+            "type": "string"
+          },
+          "source": {
+            "default": "auto",
+            "description": "Source override. 'auto' (default) uses the cache or best available source. 'html' forces a fresh fetch of the publisher's article page via the stealth browser, bypassing the PDF cache — use this when the cached PDF has poor section structure (≤2 sections).",
+            "enum": [
+              "auto",
+              "html"
+            ],
+            "type": "string"
+          },
+          "url": {
+            "description": "Direct URL to the article or its landing page. Use this when the search result has no DOI but shows a URL field (common for theses, institutional reports, working papers, OECD/ICO guidance). The server will attempt a direct PDF download if the URL ends in .pdf, then fall back to stealth-browser landing-page extraction. Reuses the same HTML extraction pipeline as DOI landing pages.",
+            "type": "string"
+          },
+          "use_proxy": {
+            "default": false,
+            "description": "Route uncached fetches through institutional proxy",
+            "type": "boolean"
+          },
+          "zotero_key": {
+            "description": "Zotero item key — fallback for Zotero-only items that have no DOI. Use this when search_papers returns a result with '★ IN ZOTERO' but no DOI.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "fetch_fulltext"
+    },
+    {
+      "description": "Read ANY document at a URL — PDF, Word (.docx), PowerPoint (.pptx), Excel (.xlsx/.xls), EPUB or CSV — as Markdown. Not limited to academic work: use it for reports, policy papers, guidance, judgments, consultation documents, slide decks and spreadsheets.\n\nUSE THIS WHENEVER A LINK IS A FILE RATHER THAN A WEB PAGE. Web scrapers and fetch tools such as scrapling cannot parse PDFs or Office files; they return raw bytes that are unreadable. This tool downloads the file (plain HTTP, then the institutional proxy, then a stealth browser past Cloudflare-style blocks), converts it (PDFs through the server's PDF pipeline with heading detection and OCR for scans; Office files through markitdown), and caches it.\n\nNAVIGATION (same as fetch_fulltext): mode='auto' (default) returns short documents whole and longer ones as a section map with keywords and character offsets. Then read with mode='section' (heading name; PowerPoint slides are sections, Excel sheets are sections), mode='range' (range_start/range_end), or search_in_article(ref='<url>', terms=[...]). Repeat calls are served from cache.\n\nIf the URL is an HTML page, its text is returned along with any PDF/Office links found on it — call this tool again on the link you want.\n\nZOTERO: nothing is added unless save_to_zotero=true. Set it when the document is a source worth keeping for ongoing research or citing later; it creates a Zotero 'document' item with the URL (and the PDF attached, for PDFs), skipping URLs already in the library. For scholarly articles with a DOI use fetch_fulltext, which verifies the text is the right paper.\n\nSlow downloads may return a pending response while acquisition continues. Repeat the identical call to collect the document; pending does not mean inaccessible.",
+      "inputSchema": {
+        "properties": {
+          "mode": {
+            "default": "auto",
+            "description": "'auto' — whole text if short (≤20,000 chars), otherwise the section map. 'sections' — headings/slides/sheets with keywords and offsets. 'section' — one section by name (fuzzy). 'preview' — opening of each section. 'range' — character slice. 'full' — everything (truncated at the response limit; continue with mode='range').",
+            "enum": [
+              "auto",
+              "full",
+              "sections",
+              "preview",
+              "section",
+              "range"
+            ],
+            "type": "string"
+          },
+          "policy_document_id": {
+            "description": "Overton id of the policy document this URL belongs to (from search_policy). Supplies its real title, issuing body and date.",
+            "type": "string"
+          },
+          "range_end": {
+            "description": "End character offset (exclusive) for mode='range'.",
+            "type": "integer"
+          },
+          "range_start": {
+            "description": "Start character offset for mode='range'.",
+            "type": "integer"
+          },
+          "refresh": {
+            "default": false,
+            "description": "Ignore the cached copy and download the document again.",
+            "type": "boolean"
+          },
+          "save_to_zotero": {
+            "default": false,
+            "description": "Also save the document to the Zotero library (as a 'document' item with its URL, or a 'report' item when Overton metadata is known; PDFs are attached). Off by default.",
+            "type": "boolean"
+          },
+          "section": {
+            "description": "Section/slide/sheet name for mode='section'.",
+            "type": "string"
+          },
+          "url": {
+            "description": "http(s) URL of the document (or of a page that links to it).",
+            "type": "string"
+          },
+          "use_proxy": {
+            "default": false,
+            "description": "Also try the institutional proxy (for paywalled or IP-restricted files).",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      },
+      "name": "fetch_document"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Search the FULL TEXT of ~70% of the scholarly literature (Dimensions), including closed-access papers, to find works by what their BODY says — not only their title and abstract. Use it to find:\n  • who uses a term, phrase or concept: query='\"agonistic machine learning\"'\n  • papers discussing a provision or case: query='\"Article 22\" AND GDPR AND \"meaningful information\"'\n  • words near each other: query='\"cookie banner dark patterns\"~15' (all words within 15 words of each other)\n  • how a citing literature engages with a paper: cites_doi='10.x/y' with a query — only works citing that DOI whose text matches\n  • papers like a passage: similar_to='<a paragraph>' (concept-based, no query)\n\nQuery language: \"exact phrase\", AND (default between words), OR, NOT, brackets, wildcard suffix (regulat*), \"words\"~N proximity. Operators in capitals.\n\nRanked by Dimensions' text relevance (not reranked): body-text matches can be tangential, so read abstracts before relying on a hit. The total count is meaningful (how widely a phrase is used); by_year=true shows its use per year. Dimensions returns NO snippet of where the text matched: to see the passage, fetch_fulltext(doi=...) then search_in_article(doi=..., terms=[...]).\n\nFor topic searches by keyword use search_papers, which merges several sources and reranks by relevance.",
+      "inputSchema": {
+        "properties": {
+          "by_year": {
+            "default": false,
+            "description": "Add the number of matching works per year.",
+            "type": "boolean"
+          },
+          "cites_doi": {
+            "description": "Only works that cite this DOI. Without a query, lists its citers.",
+            "type": "string"
+          },
+          "end_year": {
+            "type": "integer"
+          },
+          "limit": {
+            "default": 15,
+            "description": "Max results (max 50).",
+            "type": "integer"
+          },
+          "offset": {
+            "default": 0,
+            "description": "Skip this many (paging).",
+            "type": "integer"
+          },
+          "query": {
+            "description": "Full-text query (phrases, AND/OR/NOT, ~N proximity, wildcards).",
+            "type": "string"
+          },
+          "search_in": {
+            "default": "full_text",
+            "description": "'full_text' (default; stemmed), 'full_text_exact' (no stemming — exact word forms, names, codes), 'title_abstract', 'title'.",
+            "enum": [
+              "full_text",
+              "full_text_exact",
+              "title_abstract",
+              "title"
+            ],
+            "type": "string"
+          },
+          "similar_to": {
+            "description": "A passage (a sentence to a few paragraphs): find publications on the same concepts. Replaces query.",
+            "type": "string"
+          },
+          "sort": {
+            "default": "relevance",
+            "enum": [
+              "relevance",
+              "citations"
+            ],
+            "type": "string"
+          },
+          "start_year": {
+            "type": "integer"
+          },
+          "types": {
+            "description": "Only these publication types.",
+            "items": {
+              "enum": [
+                "article",
+                "chapter",
+                "proceeding",
+                "monograph",
+                "preprint",
+                "book"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "search_publication_text"
+    },
+    {
+      "description": "Search POLICY DOCUMENTS and trace how research is used in policy, via Overton: ~35 million documents from governments, parliaments and legislatures, regulators, central banks, intergovernmental bodies (OECD, WHO, World Bank, IMF, UN agencies, EU institutions) and think tanks, in many languages, with their reference lists mined for citations.\n\nComplements the scholarly sources (search_papers, get_citations), which do not index this grey literature or record citations from it. Four uses:\n  • query='...' — find policy documents on a topic. Full-text search; \"quoted phrases\", AND/OR/NOT and title:word work. Each hit shows the matching passage with its page.\n  • cites_doi='10.x/y' — POLICY UPTAKE of a paper: every policy document citing it, with the sentence that cites it and the page. Use to show real-world impact or how a finding has been used (or misused) by government.\n  • policy_document_id='...' — one document in detail, including the SCHOLARLY WORKS IT CITES (DOIs, flagged ★ when already in Zotero) — the evidence base behind a report. Follow them with get_paper/fetch_fulltext.\n  • kind='articles' with query — scholarly papers that policy cites, with their policy-citation counts (research with demonstrable policy reach).\n\nFilters: country (Overton's names: 'UK', 'USA', 'Germany', 'EU' for EU institutions, 'IGO' for intergovernmental bodies), source_type ('government', 'think tank', 'igo', 'other'), source (an Overton source id from earlier results, e.g. 'adalovelace'), region ('EU27', 'OECD members', 'G20', 'Europe'...), language (ISO 639-3, e.g. 'eng', 'fra'), start_year/end_year.\n\nA topic query also searches ProQuest's POLICY FILE INDEX (think tanks, research institutes, IGOs and US government; through the institutional proxy) and lists reports Overton did not return, after Overton's list. Skipped when Overton-only filters (country, source, source_type, region, language) are set. Without an Overton key, only this Policy File search is available.\n\nFULL TEXT is not returned: read a document with fetch_document(url=..., policy_document_id=...) using the URL shown. Passing policy_document_id lets fetch_document title it correctly and, with save_to_zotero=true, save it as a Zotero report (institution, date, place) rather than a bare web document. Summaries shown are Overton's machine-generated descriptions — check the document before relying on them.",
+      "inputSchema": {
+        "properties": {
+          "cites_doi": {
+            "description": "List the policy documents that cite this DOI.",
+            "type": "string"
+          },
+          "country": {
+            "description": "Publisher country, e.g. 'UK', 'USA', 'EU', 'IGO'.",
+            "type": "string"
+          },
+          "end_year": {
+            "description": "Published in or before this year.",
+            "type": "integer"
+          },
+          "kind": {
+            "default": "documents",
+            "description": "'documents' (default) — policy documents. 'articles' — scholarly works cited by policy that match the query.",
+            "enum": [
+              "documents",
+              "articles"
+            ],
+            "type": "string"
+          },
+          "language": {
+            "description": "ISO 639-3 language code, e.g. 'eng'.",
+            "type": "string"
+          },
+          "limit": {
+            "default": 10,
+            "description": "Results to show (max 50; Overton pages hold 50).",
+            "type": "integer"
+          },
+          "page": {
+            "default": 1,
+            "description": "Overton result page (50 per page) for going deeper.",
+            "type": "integer"
+          },
+          "policy_document_id": {
+            "description": "Show one Overton document in full, with its references.",
+            "type": "string"
+          },
+          "query": {
+            "description": "Full-text search query.",
+            "type": "string"
+          },
+          "region": {
+            "description": "Source region, e.g. 'EU27', 'OECD members', 'G20'.",
+            "type": "string"
+          },
+          "sort": {
+            "description": "Default: relevance for a query, newest first for cites_doi. 'citations' applies to kind='articles' (most policy-cited first).",
+            "enum": [
+              "relevance",
+              "date",
+              "citations"
+            ],
+            "type": "string"
+          },
+          "source": {
+            "description": "Overton source id, e.g. 'adalovelace'.",
+            "type": "string"
+          },
+          "source_type": {
+            "description": "'government', 'think tank', 'igo' or 'other'.",
+            "type": "string"
+          },
+          "start_year": {
+            "description": "Published in or after this year.",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "search_policy"
+    },
+    {
+      "description": "Combined: search for papers, then immediately fetch the FULL TEXT of the best match. Returns the complete article — often 50,000+ characters.\n\nBest for: short papers, or when you need a complete overview.\n\nFor targeted questions about longer papers, prefer this workflow instead:\n  search_papers → batch_sections(dois=[...]) → search_in_article or   fetch_fulltext(mode='section').\nThis avoids loading the entire text into context.\n\nQUERY TIPS: Pass KEYWORDS in query (for the lexical APIs) and the NATURAL-LANGUAGE intent in semantic_query (for the embedder + reranker), exactly as for search_papers. Example: query='CRISPR gene editing clinical trials', semantic_query='recent clinical breakthroughs using CRISPR gene editing in patients'.",
+      "inputSchema": {
+        "properties": {
+          "domain_hint": {
+            "default": "auto",
+            "description": "'auto' (default) switches law mode on when the query is clearly legal (a case name, an Act, 'judicial review', 'tort', 'law review' ...) and says so in the output. 'law' forces it: OpenAlex's Law subfield, HeinOnline, CORE's law-school repositories and Primo law journals are added. Use it for legal scholarship whose wording does not look legal. 'general' turns law mode off.",
+            "enum": [
+              "auto",
+              "law",
+              "general"
+            ],
+            "type": "string"
+          },
+          "exclude_local": {
+            "default": false,
+            "description": "Exclude papers already in your Zotero library from the candidate list, so the fetched paper is one you don't already have. Default false.",
+            "type": "boolean"
+          },
+          "query": {
+            "description": "Lexical keyword query for the external APIs.",
+            "type": "string"
+          },
+          "result_index": {
+            "default": 0,
+            "description": "Which search result to fetch (0-indexed, default 0)",
+            "type": "integer"
+          },
+          "semantic": {
+            "description": "Include semantic Zotero hits in the candidate list. Defaults to SEMANTIC_DEFAULT_ON (true).",
+            "type": "boolean"
+          },
+          "semantic_query": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ],
+            "description": "Natural-language intent for the semantic pipeline (string or list of paraphrases). Optional; defaults to query."
+          },
+          "use_proxy": {
+            "default": false,
+            "description": "Route through institutional proxy",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "search_and_read"
+    },
+    {
+      "description": "List all available PDF URLs for a paper without downloading. Use this to check whether a paper is accessible before fetching, or to diagnose why fetch_fulltext failed for a particular DOI.",
+      "inputSchema": {
+        "properties": {
+          "doi": {
+            "description": "DOI of the paper",
+            "type": "string"
+          }
+        },
+        "required": [
+          "doi"
+        ],
+        "type": "object"
+      },
+      "name": "find_pdf_urls"
+    },
+    {
+      "description": "Hybrid search of your Zotero library (user library + ALL group libraries). Fuses BM25 keyword ranking over title, authors, abstract, tags, venue, and fulltext with the semantic embedding index, so a query only has to satisfy one of the two to surface: lexical finds the paper you can name, semantic finds the paper you can only describe.\n\nUse search_papers with source='all' for broader cross-database search.",
+      "inputSchema": {
+        "properties": {
+          "limit": {
+            "default": 10,
+            "description": "Max results",
+            "type": "integer"
+          },
+          "query": {
+            "description": "Search query",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "search_zotero"
+    },
+    {
+      "description": "Look up a paper in your Zotero library by DOI. Instant lookup when SQLite is configured — searches across ALL libraries including groups. The Zotero API cannot search by DOI, so this tool is critical for DOI-based workflows.",
+      "inputSchema": {
+        "properties": {
+          "doi": {
+            "description": "DOI to search for (e.g. '10.1234/example')",
+            "type": "string"
+          }
+        },
+        "required": [
+          "doi"
+        ],
+        "type": "object"
+      },
+      "name": "search_by_doi"
+    },
+    {
+      "description": "List all Zotero libraries (your personal library and all group libraries) with item counts. Requires SQLite access.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "list_zotero_libraries"
+    },
+    {
+      "description": "Rebuild the DOI index and the lexical (FTS5) search index from your Zotero library, and test all connections. Run after adding new papers to Zotero. Shows status of all backends: SQLite (preferred), local API, web API, and WebDAV.",
+      "inputSchema": {
+        "properties": {
+          "force_rebuild": {
+            "default": false,
+            "description": "Rebuild the lexical index from scratch instead of updating only items whose Zotero dateModified changed.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "name": "refresh_zotero_index"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Request or monitor full-text acquisition through the user's persistent iMac browser. Uses institutional access and Zotero publisher translators, prefers HTML, and queues PDFs for the configured Zotero library without duplicate parents. Returns immediately. When needs_login/needs_review, tell the user to visit the iMac; resume only after they finish. content_ready means fetch_fulltext can read it; Zotero saving is separate. Actions: request (doi/url), status (optional id), resume/defer/cancel (id). Defer preserves a paused request while freeing its worker for other papers.\n\naction='handoff' (doi, optional url) instead asks the USER to save the article with Zotero Connector in their own signed-in browser: it returns a link and steps to show them. Their save syncs straight to their Zotero. Call handoff again with the same DOI once they have saved it: state 'ready' means fetch_fulltext can now read it; 'waiting'/'syncing' means not yet. Prefer handoff when the user is at their computer.",
+      "inputSchema": {
+        "properties": {
+          "action": {
+            "default": "status",
+            "enum": [
+              "request",
+              "status",
+              "resume",
+              "defer",
+              "cancel",
+              "handoff"
+            ],
+            "type": "string"
+          },
+          "doi": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "browser_acquisition"
+    },
+    {
+      "description": "Inspect recent Zotero auto-import attempts, startup write probe state, and persistent queue depth. Use this to diagnose silent import failures.",
+      "inputSchema": {
+        "properties": {
+          "limit": {
+            "default": 20,
+            "description": "How many recent attempts to show (default 20, max 50).",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "zotero_import_status"
+    },
+    {
+      "description": "Fetch Scite citation intelligence for a DOI: supporting/contrasting/mentioning tallies, total citations, and retraction/correction signal.",
+      "inputSchema": {
+        "properties": {
+          "doi": {
+            "description": "Paper DOI.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "doi"
+        ],
+        "type": "object"
+      },
+      "name": "scite_enrich"
+    },
+    {
+      "description": "Scan Zotero items (via SQLite shadow DB) for Scite retraction/correction notices. Optionally filter by collection key/name fragment.",
+      "inputSchema": {
+        "properties": {
+          "collection": {
+            "description": "Optional Zotero collection key or name fragment.",
+            "type": "string"
+          },
+          "limit": {
+            "default": 200,
+            "description": "Max Zotero DOI items to scan (default 200, max 2000).",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "scite_check_retractions"
+    },
+    {
+      "description": "Semantic search over your Zotero library using the ChromaDB embedding index.\n\nReturns chunk-level hits (up to *k* unique items after reranking). Each result includes:\n  • item_key, doi, title, score, rerank_score, snippet\n  • verified char_start / char_end, with a content hash and passage id;\n    follow the supplied fetch_fulltext range call, including expected_content_hash.\n  • source: article_section, article_text, ft_cache or abstract.\nOffsets from older extractions are realigned to current text where possible; otherwise the hit remains available without an unsafe range link.\n\nA cross-encoder reranker (BAAI/bge-reranker-v2-m3) rescores the candidate pool before returning results. If the model is not loaded yet, bi-encoder ranking is used as a fallback.\n\nIMPORTANT: If semantic_index_status reports in_progress=true, the index is still being built and recall is partial — items not yet embedded will not appear in results. Fall back to search_zotero for known-item lookups during a build.",
+      "inputSchema": {
+        "properties": {
+          "k": {
+            "default": 10,
+            "description": "Number of unique items to return (default 10, max 50).",
+            "type": "integer"
+          },
+          "query": {
+            "description": "Natural language query.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "semantic_search_zotero"
+    },
+    {
+      "description": "Show semantic index status: last sync, model, item count, and cache path.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "semantic_index_status"
+    },
+    {
+      "description": "Sync or rebuild the semantic index.\n\n**Normal use (resume/incremental sync):** call with no arguments. This continues from where the last sync left off and never deletes existing vectors. Returns immediately — the sync runs in the background. Use semantic_index_status to monitor progress.\n\n**Force full rebuild (DESTRUCTIVE):** wipes the entire ChromaDB collection and re-embeds all ~500k chunks from scratch. This takes several days on typical hardware. ONLY do this if the embedding model has changed or the index is corrupt. Requires setting `confirm_wipe` to the exact string 'YES_WIPE_THE_ENTIRE_INDEX' — this is intentionally hard to type so an LLM cannot trigger it accidentally.\n\nOptional `provider` and `model` override the defaults from SEMANTIC_PROVIDER / SEMANTIC_MODEL for this run. Switching provider ALWAYS requires a force rebuild.\n\nProviders: local (sentence-transformers, any model id), openai (needs OPENAI_API_KEY; set OPENAI_BASE_URL for a local llama-server), gemini (needs GEMINI_API_KEY). Vectors are always stored locally.",
+      "inputSchema": {
+        "properties": {
+          "confirm_wipe": {
+            "description": "Must be exactly 'YES_WIPE_THE_ENTIRE_INDEX' to perform a destructive full rebuild. Omit for normal incremental sync.",
+            "type": "string"
+          },
+          "fulltext": {
+            "default": false,
+            "description": "Deprecated — has no effect. Chunk-level sync always reads ft-cache.",
+            "type": "boolean"
+          },
+          "model": {
+            "description": "Arbitrary model id for the chosen provider. Defaults to SEMANTIC_MODEL.",
+            "type": "string"
+          },
+          "provider": {
+            "description": "Embedding provider: local | openai | gemini. Defaults to SEMANTIC_PROVIDER.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "semantic_index_rebuild"
+    },
+    {
+      "description": "Search within a cached article for specific terms or concepts. Returns a distribution heatmap showing WHERE each term concentrates across the paper, plus ranked text snippets with context and section attribution.\n\nOften the fastest way to answer a specific question — more efficient than reading full text or even whole sections. Works well even when section detection is poor.\n\nTIPS:\n- Use 2-5 varied terms with synonyms and abbreviations (e.g. 'algorithmic bias', 'discrimination', 'fairness', 'GDPR').\n- Multi-word phrases work: 'due diligence', 'surveillance capitalism'.\n- Follow up with fetch_fulltext(mode='range') using character offsets from results to read broader context around a match.\n\nThe article must have been fetched previously via fetch_fulltext, batch_sections, or search_and_read.",
+      "inputSchema": {
+        "properties": {
+          "context_chars": {
+            "default": 500,
+            "description": "Characters of context around each match (default 500, max 2000)",
+            "type": "integer"
+          },
+          "doi": {
+            "description": "DOI of the article to search within",
+            "type": "string"
+          },
+          "max_matches_per_term": {
+            "default": 3,
+            "description": "Maximum matches to return per term (default 3, max 10)",
+            "type": "integer"
+          },
+          "ref": {
+            "description": "Instead of doi: any identifier accepted by fetch_fulltext's ref (Zotero key, citekey, URL, SSRN/arXiv id, title + author).",
+            "type": "string"
+          },
+          "terms": {
+            "description": "1-5 search terms or short phrases. Each is searched independently. Use varied phrasings for best coverage.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "terms"
+        ],
+        "type": "object"
+      },
+      "name": "search_in_article"
+    },
+    {
+      "description": "Get section listings (with keywords) for multiple papers in one call. Slow fetches return per-DOI pending status after about 20 seconds and continue in the background. Repeat the same call to collect them without restarting downloads. Uncached papers are automatically fetched in parallel — so this is also the fastest way to fetch and survey a batch of papers from search results.\n\nReturns a combined overview showing the structure, headings, and topic keywords for each paper. Much faster than calling fetch_fulltext repeatedly.\n\nTypical workflow: search_papers → batch_sections(dois=[...from results...]) → read the sections listings → fetch_fulltext(mode='section') or search_in_article on the papers and sections you care about.",
+      "inputSchema": {
+        "properties": {
+          "dois": {
+            "description": "DOIs to get sections for (up to 10, together with refs)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "refs": {
+            "description": "Any identifiers, as for fetch_fulltext's ref: Zotero keys, citekeys, URLs, SSRN/arXiv ids or titles (+ author). Mixed freely with dois.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "use_proxy": {
+            "default": false,
+            "description": "Route uncached fetches through institutional proxy",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "name": "batch_sections"
+    },
+    {
+      "description": "Search for terms across multiple cached papers simultaneously. Returns a compact summary showing which papers mention which terms and where they concentrate — helping you quickly identify the most relevant paper for a specific concept before drilling in.\n\nPapers must have been fetched previously (use batch_sections to fetch and survey them first). Returns match counts and concentration patterns, not full snippets — use search_in_article on individual papers for detailed passages.",
+      "inputSchema": {
+        "properties": {
+          "dois": {
+            "description": "DOIs to search across (up to 10)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "terms": {
+            "description": "1-5 search terms or short phrases",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "dois",
+          "terms"
+        ],
+        "type": "object"
+      },
+      "name": "batch_search"
+    },
+    {
+      "description": "Find the passages that discuss a concept across MANY cached papers at once, ranked best-first.\n\nThis is the literature-review tool. Where search_in_article shows you where a term appears in ONE paper, and batch_search gives you match COUNTS across several, this returns the actual ranked PASSAGES across the whole set — so a paper with one strong, on-topic passage outranks one that mentions the term twenty times in passing.\n\nScoring is BM25 over overlapping windows, so a natural-language query works better than a single keyword: 'how fairness metrics trade off against accuracy' beats 'fairness'.\n\nPapers must already be in the text cache — run batch_sections or fetch_fulltext on them first. Uncached DOIs are reported back, never silently fetched.",
+      "inputSchema": {
+        "properties": {
+          "dois": {
+            "description": "DOIs of cached papers to search across",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "limit": {
+            "default": 10,
+            "description": "Max papers to return (default 10)",
+            "type": "integer"
+          },
+          "max_passages": {
+            "default": 3,
+            "description": "Passages per paper (default 3)",
+            "type": "integer"
+          },
+          "query": {
+            "description": "Natural-language description of the concept to find",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query",
+          "dois"
+        ],
+        "type": "object"
+      },
+      "name": "search_in_corpus"
+    },
+    {
+      "description": "Find work related to a set of seed papers using the citation graph rather than keywords.\n\nGive it 2-10 seed DOIs that define the territory you care about. It ranks candidates by three signals over the seed set:\n• shared references — papers your seeds jointly cite (the shared foundations)\n• shared citers — papers that cite several of your seeds (surveys, direct successors)\n• co-citation — papers repeatedly cited alongside your seeds (the same conversation, possibly different vocabulary)\n\nThis is the systematic-review gap-finding step. It surfaces work that keyword search structurally cannot reach, because relevance here is defined by what authors cite, not what words they chose. Results already in your Zotero library are flagged, not removed.",
+      "inputSchema": {
+        "properties": {
+          "exclude_dois": {
+            "description": "DOIs to omit (e.g. results you've already seen)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "limit": {
+            "default": 25,
+            "description": "Max related works to return (default 25)",
+            "type": "integer"
+          },
+          "seed_dois": {
+            "description": "2-10 seed DOIs defining the topic neighbourhood",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "seed_dois"
+        ],
+        "type": "object"
+      },
+      "name": "discover_related"
+    },
+    {
+      "description": "Save papers to your Zotero library (metadata only, no PDF).\n\nCloses the loop from discovery to library: run search_papers or discover_related, then save the external hits worth keeping. A DOI alone is enough — bibliographic metadata is pulled from Crossref or DataCite and the correct Zotero item type is inferred.\n\nPapers already in the library are SKIPPED, not duplicated. Requires a configured Zotero Web API key with write access or a writable local API.",
+      "inputSchema": {
+        "properties": {
+          "items": {
+            "description": "Papers to save (max 25)",
+            "items": {
+              "properties": {
+                "authors": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "doi": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "venue": {
+                  "type": "string"
+                },
+                "work_type": {
+                  "type": "string"
+                },
+                "year": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "name": "zotero_save_items"
+    },
+    {
+      "description": "Render DOIs as a BibTeX or CSL-JSON bibliography, ready to paste into a manuscript or a reference manager.\n\nMetadata comes from your Zotero library when the paper is in it, otherwise from Crossref. Cite keys are surnameYEARfirstword, disambiguated on collision.",
+      "inputSchema": {
+        "properties": {
+          "dois": {
+            "description": "DOIs to render",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "format": {
+            "default": "bibtex",
+            "description": "Output format (default bibtex)",
+            "enum": [
+              "bibtex",
+              "csl-json"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "dois"
+        ],
+        "type": "object"
+      },
+      "name": "export_citations"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "readOnlyHint": false
+      },
+      "description": "File a bug, a limitation or an engineering suggestion about this server into the durable queue a maintainer or coding agent reads and actions. Please use it.\n\nYou see this system from an angle its users do not: you hit the tool contracts, the metadata sources and the retrieval paths directly, against real questions. If you only mention a problem in your reply, it dies with the conversation.\n\nREPORT AT THE LEVEL OF THE SYSTEM, NOT THE SYMPTOM. The valuable report is 'fetch_fulltext returns the abstract with no indication the PDF fetch fell back, so a caller cannot tell a 200-word record from a full paper', not 'the text was short'. Say what you were trying to do and the exact call (arguments included), what came back and what you expected, why it matters — what it would cost a researcher who trusted the answer — and where the fault seems to sit if you can tell.\n\nWorth reporting: a search whose filters cannot express the question; a DOI or ISBN that resolves to the wrong record; deduplication that merges distinct works or splits one; a citation count that disagrees across sources with no way to tell which is right; a result you could not tell was truncated or incomplete; a tool whose granularity fights the task. Batch several findings into one report. Never include credentials.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "actual_behavior": {
+            "type": "string"
+          },
+          "category": {
+            "enum": [
+              "bug",
+              "reliability",
+              "feature",
+              "usability",
+              "documentation",
+              "other"
+            ],
+            "type": "string"
+          },
+          "client": {
+            "description": "Client and version, if known",
+            "type": "string"
+          },
+          "context": {
+            "description": "Non-secret diagnostic context",
+            "type": "string"
+          },
+          "details": {
+            "maxLength": 20000,
+            "type": "string"
+          },
+          "expected_behavior": {
+            "type": "string"
+          },
+          "reproduction_steps": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 25,
+            "type": "array"
+          },
+          "severity": {
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "critical"
+            ],
+            "type": "string"
+          },
+          "summary": {
+            "maxLength": 300,
+            "type": "string"
+          },
+          "tool_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "summary",
+          "details"
+        ],
+        "type": "object"
+      },
+      "name": "submit_feedback"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "List feedback awaiting investigation, newest first — the maintainer/coding agent's work queue. Defaults to status='open'. Read one in full with get_feedback(id), then close it with update_feedback(id, status, resolution) once the underlying cause is fixed.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 20,
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "open",
+              "triaged",
+              "in_progress",
+              "resolved",
+              "wont_fix"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "list_feedback"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Read one feedback item, including reproduction details.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "name": "get_feedback"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Update feedback triage status and record the resolution. Put the actual fix in 'resolution' — the commit, the changed function, or why it is wont_fix — so the next agent to read the queue can tell what was done.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "resolution": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "open",
+              "triaged",
+              "in_progress",
+              "resolved",
+              "wont_fix"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "status"
+        ],
+        "type": "object"
+      },
+      "name": "update_feedback"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Check that each retrieval pathway still works by asking it a question with a known answer: Crossref, OpenAlex, Semantic Scholar, Unpaywall, scite, Primo, CORE, HeinOnline and ProQuest (through the library proxy), Overton, Google Books, the Zotero Web API, the fallback service (Mapping DB and Fallback URLs, nothing downloaded) and the Scrapling browser. full=true also downloads a CORE full text and a subscription PDF through the proxied browser (about 30 s more). Use it when results look thin, to tell 'nothing exists' from 'a source is down'. A daily run files a feedback item for each pathway that starts failing.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "full": {
+            "default": false,
+            "type": "boolean"
+          },
+          "only": {
+            "description": "Probe names to run, e.g. ['heinonline'].",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "name": "source_health"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Search Google Books for BOOKS (monographs, edited volumes, textbooks, older and public-domain works) — a separate, opt-in search: search_papers covers articles and only some books, and Google's ranking (every edition and reprint) does not mix with it, so run both when a question needs books as well as articles. Design the query for books: a topic phrase plus fielded filters (title, author, subject, publisher). Editions sharing an ISBN are merged. Each hit shows its ISBN, whether it is in the Zotero library, and how to read it: fetch_fulltext(isbn=...) tries the library copy, open-access copies, then the fallback service if configured. Public-domain volumes without an ISBN are read with fetch_fulltext(url=<download link>).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "author": {
+            "description": "Author name (inauthor:).",
+            "type": "string"
+          },
+          "end_year": {
+            "type": "integer"
+          },
+          "free_only": {
+            "default": false,
+            "description": "Only free (mostly public-domain) e-books.",
+            "type": "boolean"
+          },
+          "isbn": {
+            "description": "Look up one ISBN.",
+            "type": "string"
+          },
+          "language": {
+            "description": "Two-letter language code, e.g. 'en'.",
+            "type": "string"
+          },
+          "limit": {
+            "default": 15,
+            "maximum": 40,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "order": {
+            "default": "relevance",
+            "enum": [
+              "relevance",
+              "newest"
+            ],
+            "type": "string"
+          },
+          "publisher": {
+            "description": "Publisher (inpublisher:).",
+            "type": "string"
+          },
+          "query": {
+            "description": "Free-text topic, e.g. 'platform regulation europe'.",
+            "type": "string"
+          },
+          "start_year": {
+            "type": "integer"
+          },
+          "subject": {
+            "description": "Subject category, e.g. 'Law' (subject:).",
+            "type": "string"
+          },
+          "title": {
+            "description": "Words that must be in the title (intitle:).",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "search_books"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "List the files the fallback service holds for a DOI or ISBN, without downloading anything: format, size, listed title/author/year/language, and whether the listing flags problems. fetch_fulltext uses this service automatically as a last resort and picks the most machine-readable copy (EPUB, then PDF) whose title matches; use this tool when that choice was the wrong edition or scan, then call fetch_fulltext(doi|isbn=..., fallback_file=<md5>). A match on the identifier does not guarantee the same edition.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "format": {
+            "description": "Only this format, e.g. 'pdf' or 'epub'.",
+            "type": "string"
+          },
+          "identifier": {
+            "description": "A DOI or an ISBN-10/13.",
+            "type": "string"
+          },
+          "kind": {
+            "description": "Optional; detected from the identifier when omitted.",
+            "enum": [
+              "doi",
+              "isbn"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "identifier"
+        ],
+        "type": "object"
+      },
+      "name": "fallback_lookup"
+    }
+  ]
+}

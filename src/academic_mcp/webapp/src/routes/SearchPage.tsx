@@ -144,6 +144,7 @@ export function SearchPage() {
     },
     enabled: q.length > 1,
     staleTime: 5 * 60_000,
+    refetchInterval: query => query.state.data?.pending ? 3000 : false,
   })
 
   // A ticking clock while the sources answer: searches take several seconds.
@@ -343,8 +344,9 @@ export function SearchPage() {
 
       {isFetching && <Busy>Asking the sources{startedAt != null && ` (${((performance.now() - startedAt) / 1000).toFixed(1)} s)`}</Busy>}
       <ErrorLine error={error} />
+      {data?.pending && <Busy>Comprehensive search continues. {data.fetch_job?.message}. This page checks for the complete results automatically.</Busy>}
 
-      {data && !isFetching && (
+      {data && !data.pending && !isFetching && (
         <>
           <p>
             {works.length === 0 ? (

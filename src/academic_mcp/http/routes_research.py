@@ -288,6 +288,36 @@ async def zotero_save(body: SaveRequest):
 # Source health and feedback
 # ---------------------------------------------------------------------------
 
+
+@router.get("/api/tool-contract", dependencies=[AuthRequired])
+async def tool_contract() -> dict:
+    from .. import tool_contract as schema
+    from ..server import list_tools
+    visible = await list_tools()
+    return {"sha256": schema.digest(), "tools": [t.model_dump(mode="json", exclude_none=True) for t in visible]}
+
+
+@router.get("/api/acquisition", dependencies=[AuthRequired])
+async def acquisition_status() -> dict:
+    from .. import browser_acquisition
+    return await browser_acquisition.status()
+
+
+class AcquisitionAction(BaseModel):
+    action: str
+
+
+@router.post("/api/acquisition/{job_id}", dependencies=[AuthRequired])
+async def acquisition_control(job_id: str, body: AcquisitionAction) -> dict:
+    from .. import browser_acquisition
+    try:
+        result = await browser_acquisition.control(job_id, body.action)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    if result is None:
+        raise HTTPException(status_code=404, detail="Unknown acquisition job")
+    return result
+
 _last_health: dict = {}
 
 

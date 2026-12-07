@@ -27,10 +27,10 @@ def _extract(source, markdown, pages=None):
         if markdown
         else pdf_extractor.extract_text_with_sections(source)
     )
-    if isinstance(source, Path) and not markdown:
+    if isinstance(source, Path):
         try:
             result["_charmap"] = pdf_extractor.build_charmap_bytes(
-                source, result["text"]
+                source, result["text"], markdown=markdown
             )
         except Exception:
             pass
@@ -69,6 +69,10 @@ def _extract_child(sender, source, markdown, pages, task=None):
         if task == "ocr":
             sender.send((True, _ocr(source, pages)))
             return
+        if task == "charmap":
+            from .pdf_extractor import build_charmap_bytes
+            sender.send((True, build_charmap_bytes(source, pages, markdown=markdown)))
+            return
         sender.send((True, _extract(source, markdown, pages)))
     except Exception as exc:
         sender.send((False, f"{type(exc).__name__}: {exc}"))
@@ -102,6 +106,11 @@ async def extract(source, markdown, pages=None):
     # Positions for PDF highlighting were computed for the old text.
     recognised.pop("_charmap", None)
     return recognised
+
+
+async def charmap(source, text, markdown=True):
+    """Backfill an existing article's map in the isolated PDF worker."""
+    return await _run(source, markdown, text, "charmap", float(os.getenv("PDF_PARSE_TIMEOUT_SECONDS", "120")))
 
 
 async def _run(source, markdown, pages, task, timeout):

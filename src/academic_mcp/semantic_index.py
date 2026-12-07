@@ -400,7 +400,7 @@ class SemanticIndex:
         payload = {
             "item": item,
             "files": files,
-            "format": 2,
+            "format": 3,
             "chunk_chars": chunking._CHUNK_CHARS,
             "overlap": chunking._OVERLAP_CHARS,
             "cap": chunking._MAX_FT_CHARS,
@@ -594,6 +594,7 @@ class SemanticIndex:
                         "char_start": chunk.char_start,
                         "char_end": chunk.char_end,
                         "chunk_source": chunk.source,
+                        "content_hash": chunk.content_hash,
                         "provider": embedder.provider,
                         "model": embedder.model,
                         "text_format": 2,
@@ -689,6 +690,7 @@ class SemanticIndex:
                         "char_start": int(md.get("char_start") or 0),
                         "char_end": int(md.get("char_end") or 0),
                         "chunk_source": md.get("chunk_source") or "unknown",
+                        "content_hash": md.get("content_hash") or "",
                         "chunk_idx": int(md.get("chunk_idx") or 0),
                         "chunk_count": int(md.get("chunk_count") or 1),
                     }
@@ -743,6 +745,7 @@ class SemanticIndex:
                         "char_start": int(md.get("char_start") or 0),
                         "char_end": int(md.get("char_end") or 0),
                         "chunk_source": md.get("chunk_source") or "unknown",
+                        "content_hash": md.get("content_hash") or "",
                         "chunk_idx": int(md.get("chunk_idx") or 0),
                         "chunk_count": int(md.get("chunk_count") or 1),
                     }

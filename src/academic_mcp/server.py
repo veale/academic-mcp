@@ -197,6 +197,7 @@ TOOLS = [
             "publications use search_policy, or set include_policy=true here to add a "
             "separate list of matching policy documents from Overton. Papers shown are "
             "also marked with how many policy documents cite them (policy_counts)."
+            "\n\nSlow searches may return a pending response while every source continues. Repeat the identical call to collect the complete results; a pending response is not an empty search."
         ),
         inputSchema={
             "type": "object",
@@ -270,8 +271,8 @@ TOOLS = [
                     "type": "string",
                     "description": (
                         "Filter results by publication venue name "
-                        "(e.g. 'Nature', 'NeurIPS'). Applies to OpenAlex; "
-                        "Semantic Scholar results are post-filtered. Optional."
+                        "(e.g. 'Nature', 'NeurIPS'). Applied consistently after merging "
+                        "all sources. Unknown venues return no matches rather than widening the search."
                     ),
                 },
                 "domain_hint": {
@@ -692,6 +693,7 @@ TOOLS = [
             "publisher's article page via the stealth browser — HTML articles often have "
             "better section structure. The HTML result replaces the cache only if it has "
             ">1500 words and at least 3 parsed sections."
+            "\n\nSlow retrieval may return a pending response. Acquisition continues through all configured sources; repeat the identical call to collect the result. The response wait never cancels retrieval."
         ),
         inputSchema={
             "type": "object",
@@ -778,6 +780,10 @@ TOOLS = [
                         "Fuzzy-matched against headings, e.g. 'introduction' or 'methods'."
                     ),
                 },
+                "expected_content_hash": {
+                    "type": "string",
+                    "description": "Text revision returned by semantic search. With range mode, rejects stale offsets so you can search again against the current extraction.",
+                },
                 "range_start": {
                     "type": "integer",
                     "description": "Start character offset (used with mode='range').",
@@ -837,6 +843,7 @@ TOOLS = [
             "'document' item with the URL (and the PDF attached, for PDFs), skipping URLs "
             "already in the library. For scholarly articles with a DOI use fetch_fulltext, "
             "which verifies the text is the right paper."
+            "\n\nSlow downloads may return a pending response while acquisition continues. Repeat the identical call to collect the document; pending does not mean inaccessible."
         ),
         inputSchema={
             "type": "object",
@@ -1221,14 +1228,15 @@ TOOLS = [
                      "PDFs for the configured Zotero library without duplicate parents. Returns immediately. "
                      "When needs_login/needs_review, tell the user to visit the iMac; resume only after they "
                      "finish. content_ready means fetch_fulltext can read it; Zotero saving is separate. "
-                     "Actions: request (doi/url), status (optional id), resume/cancel (id).\n\n"
+                     "Actions: request (doi/url), status (optional id), resume/defer/cancel (id). "
+                     "Defer preserves a paused request while freeing its worker for other papers.\n\n"
                      "action='handoff' (doi, optional url) instead asks the USER to save the article with "
                      "Zotero Connector in their own signed-in browser: it returns a link and steps to show "
                      "them. Their save syncs straight to their Zotero. Call handoff again with the same DOI "
                      "once they have saved it: state 'ready' means fetch_fulltext can now read it; "
                      "'waiting'/'syncing' means not yet. Prefer handoff when the user is at their computer."),
         inputSchema={"type": "object", "properties": {
-            "action": {"type": "string", "enum": ["request", "status", "resume", "cancel", "handoff"], "default": "status"},
+            "action": {"type": "string", "enum": ["request", "status", "resume", "defer", "cancel", "handoff"], "default": "status"},
             "doi": {"type": "string"}, "url": {"type": "string"}, "id": {"type": "string"}
         }},
         annotations={"readOnlyHint": False, "destructiveHint": False},
@@ -1292,9 +1300,11 @@ TOOLS = [
             "Returns chunk-level hits (up to *k* unique items after reranking). "
             "Each result includes:\n"
             "  • item_key, doi, title, score, rerank_score, snippet\n"
-            "  • char_start / char_end: character offsets into the PDF text cache;\n"
-            "    pass these to fetch_fulltext(mode='range', ...) to read the exact passage.\n"
-            "  • chunk_source: 'ft_cache' (PDF fulltext) or 'abstract'\n\n"
+            "  • verified char_start / char_end, with a content hash and passage id;\n"
+            "    follow the supplied fetch_fulltext range call, including expected_content_hash.\n"
+            "  • source: article_section, article_text, ft_cache or abstract.\n"
+            "Offsets from older extractions are realigned to current text where possible; "
+            "otherwise the hit remains available without an unsafe range link.\n\n"
             "A cross-encoder reranker (BAAI/bge-reranker-v2-m3) rescores the candidate "
             "pool before returning results. If the model is not loaded yet, "
             "bi-encoder ranking is used as a fallback.\n\n"
@@ -1880,7 +1890,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> Any:
             elif action == "handoff":
                 from . import desktop_handoff
                 result = await desktop_handoff.handoff(arguments.get("doi"), arguments.get("url"))
-            elif action in {"resume", "cancel"}:
+            elif action in {"resume", "defer", "cancel"}:
                 if not arguments.get("id"):
                     raise ValueError("Job id is required")
                 result = await browser_acquisition.control(arguments["id"], action)
@@ -1980,7 +1990,10 @@ async def _handle_compat_search(args: dict) -> CallToolResult:
     if not query:
         payload = {"results": []}
     else:
-        hits = await _collect_search_results({"query": query, "limit": 10, "source": "all"})
+        from .core import fetch_jobs
+        _, hits = await fetch_jobs.wait_for_result(
+            fetch_jobs.request_key("compat-search", {"query": query}),
+            lambda: _collect_search_results({"query": query, "limit": 10, "source": "all"}), 0)
         results = []
         seen: set[str] = set()
         for hit in hits:
@@ -2025,7 +2038,10 @@ async def _handle_compat_fetch(args: dict) -> CallToolResult:
         article_id = ArticleId(doi=doi)
         canonical_url = f"https://doi.org/{doi}"
 
-    article = await core_fetch.fetch_article(article_id, mode="full")
+    from .core import fetch_jobs
+    _, article = await fetch_jobs.wait_for_result(
+        fetch_jobs.request_key("compat-fetch", article_id.model_dump()),
+        lambda: core_fetch.fetch_article(article_id, mode="full"), 0)
     if article.error and not article.text:
         raise ValueError(article.error)
     title = str(article.metadata.get("title") or article.doi or item_id)
@@ -2190,7 +2206,7 @@ async def _handle_semantic_search_zotero(args: dict) -> list[TextContent]:
         lines.append(f"    key={h.item_key} | {score_str}")
         if h.doi:
             lines.append(f"    DOI: {h.doi}")
-        if h.chunk_source == "ft_cache":
+        if h.offsets_valid:
             lines.append(
                 f"    chunk: chars {h.char_start or 0}–{h.char_end or 0} "
                 f"(chunk {(h.chunk_idx or 0)+1}/{h.chunk_count or 1})"
@@ -2198,8 +2214,10 @@ async def _handle_semantic_search_zotero(args: dict) -> list[TextContent]:
             _ident = f"doi='{h.doi}'" if h.doi else f"zotero_key='{h.item_key}'"
             lines.append(
                 f"    → fetch_fulltext({_ident}, mode='range', "
-                f"range_start={h.char_start or 0}, range_end={h.char_end or 0})"
+                f"range_start={h.char_start or 0}, range_end={h.char_end or 0}, expected_content_hash='{h.content_hash}')"
             )
+        elif h.chunk_source != "abstract":
+            lines.append("    Passage offsets need realignment; fetch this work, then search_in_article for the quoted terms.")
         if h.snippet:
             lines.append(f"    {h.snippet[:220]}")
         lines.append("")
@@ -2544,6 +2562,20 @@ def _render_search_hit(i: int, r, current_year: int) -> str:
 
 
 async def _handle_search(args: dict) -> list[TextContent]:
+    from .core import fetch_jobs
+    import os
+    key = fetch_jobs.request_key("mcp-search", args)
+    done, result = await fetch_jobs.wait_for_result(
+        key, lambda: _search_response(args), float(os.getenv("SEARCH_RESPONSE_WAIT_SECONDS", "25")))
+    if done:
+        return result
+    return [TextContent(type="text", text=(
+        f"⏳ Comprehensive search continues ({fetch_jobs.describe(key)}). Job: {key}. "
+        "Repeat search_papers with the same arguments to collect the complete merged results. "
+        "Slow sources are still being consulted; this is not an empty result or a failure."))]
+
+
+async def _search_response(args: dict) -> list[TextContent]:
     global _semantic_empty_hint_shown
 
     query = args["query"]
@@ -2580,6 +2612,10 @@ async def _handle_search(args: dict) -> list[TextContent]:
     # ── Format output as RAG-friendly text ────────────────────────
     if not results:
         text = f"No papers found for '{query}'.\n" + _law_mode_note(diag) + policy_text
+        if diag.get("venue_unresolved"):
+            text += f"The requested venue '{diag['venue_unresolved']}' could not be resolved in OpenAlex; the search was not broadened.\n"
+        elif args.get("venue"):
+            text += f"No merged records matched venue '{args['venue']}'.\n"
         if want_diagnostics:
             text += "\n" + _format_diagnostics(diag)
         return [TextContent(type="text", text=text)]
@@ -3526,6 +3562,22 @@ def _format_fetched_for_mcp(fa) -> list[TextContent]:
 
 
 async def _handle_fetch_pdf(args: dict) -> list[TextContent]:
+    from .core import fetch_jobs
+    arguments = {k: v for k, v in args.items() if not k.startswith("_")}
+    key = fetch_jobs.request_key("mcp-article", arguments)
+    done, result = await fetch_jobs.wait_for_result(
+        key, lambda: _fetch_pdf_response(arguments), args.get("_wait_seconds"))
+    if done:
+        return result
+    progress = fetch_jobs.status(key)
+    return [TextContent(type="text", text=(
+        f"⏳ Full-text retrieval is still in progress ({progress['message']}). "
+        f"Job: {key}. Repeat fetch_fulltext with the same arguments to collect the result. "
+        "The response wait ended; acquisition continues through the remaining sources. "
+        "This is not a retrieval failure."))]
+
+
+async def _fetch_pdf_response(args: dict) -> list[TextContent]:
     try:
         from .core import fetch as core_fetch
         from .core.types import ArticleId
@@ -3548,6 +3600,7 @@ async def _handle_fetch_pdf(args: dict) -> list[TextContent]:
         use_proxy=args.get("use_proxy", False),
         pages=args.get("pages"),
         source=args.get("source", "auto"),
+        expected_content_hash=args.get("expected_content_hash"),
     )
     out = _format_fetched_for_mcp(article)
     note = await _heinonline_save_note(article, bool(args.get("save_to_zotero", False)))
@@ -3739,6 +3792,20 @@ async def _proquest_save_note(article, save: bool, stored: dict, cached) -> str:
 
 
 async def _handle_fetch_document(args: dict) -> list[TextContent] | CallToolResult:
+    from .core import fetch_jobs
+    arguments = {k: v for k, v in args.items() if not k.startswith("_")}
+    key = fetch_jobs.request_key("mcp-document", arguments)
+    done, result = await fetch_jobs.wait_for_result(
+        key, lambda: _fetch_document_response(arguments), args.get("_wait_seconds"))
+    if done:
+        return result
+    return [TextContent(type="text", text=(
+        f"⏳ Document retrieval continues ({fetch_jobs.describe(key)}). Job: {key}. "
+        "Repeat fetch_document with the same arguments to collect the result. "
+        "The response wait ended; this is not a retrieval failure."))]
+
+
+async def _fetch_document_response(args: dict) -> list[TextContent] | CallToolResult:
     from .core import documents
     from .core.types import FetchMode
 
@@ -4537,7 +4604,7 @@ async def _handle_batch_sections(args: dict) -> list[TextContent]:
     async def fetch_one(doi):
         resolved = doi
         if not fetch_args[doi].get("doi") or fetch_args[doi].get("zotero_key"):
-            response = await _handle_fetch_pdf({**fetch_args[doi], "use_proxy": use_proxy, "mode": "sections"})
+            response = await _handle_fetch_pdf({**fetch_args[doi], "use_proxy": use_proxy, "mode": "sections", "_wait_seconds": 0})
             return {"doi": doi, "response": response}
         if doi.startswith("10.2139/ssrn."):
             try:
@@ -4546,12 +4613,12 @@ async def _handle_batch_sections(args: dict) -> list[TextContent]:
                     resolved = remap.get("published_doi") or doi
             except Exception:
                 pass
-        response = await _handle_fetch_pdf({"doi": resolved, "use_proxy": use_proxy, "mode": "sections"})
+        response = await _handle_fetch_pdf({"doi": resolved, "use_proxy": use_proxy, "mode": "sections", "_wait_seconds": 0})
         return {"doi": resolved, "response": response}
 
     jobs = {}
     for doi in uncached:
-        jobs[doi] = fetch_jobs.get_or_start(doi + f"|proxy={use_proxy}", lambda doi=doi: fetch_one(doi))
+        jobs[doi] = fetch_jobs.get_or_start(doi + f"|proxy={use_proxy}", lambda doi=doi: fetch_one(doi), acquire_slot=False)
     if jobs:
         await asyncio.wait(set(jobs.values()), timeout=max(0, min(25, float(os.getenv("BATCH_FETCH_WAIT_SECONDS", "20")))))
     for doi in uncached:
@@ -4585,15 +4652,12 @@ async def _handle_batch_sections(args: dict) -> list[TextContent]:
                 lines.append(
                     "⏳ Fetch still in progress" + (f" ({state})" if state else "")
                     + ". Retry batch_sections with this DOI to collect the result; the download is not "
-                    "restarted, and a fetch that reaches its limit reports why it failed."
+                    "restarted. Retrieval continues through the remaining sources."
                 )
             else:
                 outcome = job.result() if job and not job.cancelled() else None
                 if isinstance(outcome, Exception):
-                    detail = (
-                        "article retrieval exceeded its deadline" if isinstance(outcome, TimeoutError)
-                        else (str(outcome) or type(outcome).__name__)
-                    )
+                    detail = str(outcome) or type(outcome).__name__
                 else:
                     response = outcome.get("response", []) if isinstance(outcome, dict) else []
                     detail = " ".join(c.text for c in response if hasattr(c, "text"))[:1200]

@@ -42,6 +42,10 @@ async def semantic_search_zotero(query: str, k: int = 10) -> list[SemanticHit]:
         ik = h.get("item_key") or ""
         if ik not in seen_keys:
             seen_keys.add(ik)
+            from .. import text_cache
+            from .passages import align_hit
+            article = text_cache.get_cached(h.get("doi") or ("zotero:" + ik))
+            h = align_hit(h, article)
             unique_hits.append(SemanticHit(
                 item_key=h.get("item_key"),
                 title=h.get("title"),
@@ -54,6 +58,9 @@ async def semantic_search_zotero(query: str, k: int = 10) -> list[SemanticHit]:
                 chunk_idx=h.get("chunk_idx"),
                 chunk_count=h.get("chunk_count"),
                 snippet=h.get("snippet"),
+                content_hash=h.get("content_hash"),
+                passage_id=h.get("passage_id"),
+                offsets_valid=h.get("offsets_valid", False),
             ))
         if len(unique_hits) >= k:
             break

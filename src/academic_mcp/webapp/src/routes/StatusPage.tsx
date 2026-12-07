@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { fetchIndexStatus } from '../api/health'
-import { fetchFeedback, fetchLastHealth, runHealth, type HealthReport } from '../api/research'
+import { fetchFeedback, fetchLastHealth, runHealth, fetchAcquisition, controlAcquisition, type HealthReport } from '../api/research'
 import { Layout } from '../components/Layout'
 import { useCapabilities } from '../lib/hooks'
 import { Busy, ErrorLine } from '../components/Bits'
@@ -197,6 +197,36 @@ function Feedback() {
   )
 }
 
+function Acquisitions() {
+  const qc = useQueryClient()
+  const queue = useQuery({ queryKey: ['acquisitions'], queryFn: fetchAcquisition, refetchInterval: 10000 })
+  const change = useMutation({
+    mutationFn: ({ id, action }: { id: string; action: 'defer' | 'resume' | 'cancel' }) => controlAcquisition(id, action),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['acquisitions'] }),
+  })
+  if (!queue.data) return <ErrorLine error={queue.error} />
+  const shown = [...new Map([...queue.data.blocked_by, ...queue.data.jobs].map(j => [j.id, j])).values()]
+    .filter(j => ['needs_login', 'needs_review', 'deferred', 'queued', 'claimed', 'failed'].includes(j.state))
+  return (
+    <>
+      <p>{queue.data.message}</p>
+      <p>{Object.entries(queue.data.counts).map(([state, n]) => `${state.replace(/_/g, ' ')}: ${n}`).join(' · ')}</p>
+      <ErrorLine error={queue.error || change.error} />
+      {shown.length > 0 && <table className="grid"><thead><tr><th>Work</th><th>State</th><th>Waiting</th><th>Action</th></tr></thead>
+        <tbody>{shown.map(j => <tr key={j.id}>
+          <td>{j.doi || j.url}<p className="note">{j.message}</p></td>
+          <td>{j.state.replace(/_/g, ' ')}{j.worker ? ` (${j.worker})` : ''}</td>
+          <td>{Math.round(j.age_seconds / 60)} min</td>
+          <td>
+            {['needs_login', 'needs_review'].includes(j.state) && <button disabled={change.isPending} onClick={() => change.mutate({ id: j.id, action: 'defer' })}>Defer</button>}
+            {['deferred', 'needs_login', 'needs_review', 'failed'].includes(j.state) && <button disabled={change.isPending} onClick={() => change.mutate({ id: j.id, action: 'resume' })}>Resume</button>}
+          </td>
+        </tr>)}</tbody>
+      </table>}
+    </>
+  )
+}
+
 export function StatusPage() {
   return (
     <Layout title="Status">
@@ -206,6 +236,8 @@ export function StatusPage() {
       <Capabilities />
       <h3>Source health</h3>
       <SourceHealth />
+      <h3>Desktop acquisitions</h3>
+      <Acquisitions />
       <h3>Feedback queue</h3>
       <Feedback />
     </Layout>
