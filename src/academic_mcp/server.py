@@ -14,11 +14,11 @@ from mcp.server import Server
 from mcp.types import CallToolResult, Tool, TextContent
 
 try:
-    from . import apis, content_extractor, core_api, feedback, overton, pdf_fetcher, pdf_extractor, scite, text_cache, web_search, zotero, zotero_import, zotero_sqlite
+    from . import apis, content_extractor, core_api, dimensions, feedback, overton, pdf_fetcher, pdf_extractor, scite, text_cache, web_search, zotero, zotero_import, zotero_sqlite
     from .config import config
     from .reranker import rerank_results
 except ImportError:
-    from academic_mcp import apis, content_extractor, core_api, feedback, overton, pdf_fetcher, pdf_extractor, scite, text_cache, web_search, zotero, zotero_import, zotero_sqlite
+    from academic_mcp import apis, content_extractor, core_api, dimensions, feedback, overton, pdf_fetcher, pdf_extractor, scite, text_cache, web_search, zotero, zotero_import, zotero_sqlite
     from academic_mcp.config import config
     from academic_mcp.reranker import rerank_results
 
@@ -125,8 +125,15 @@ TOOLS = [
     Tool(
         name="search_papers",
         description=(
-            "Search for academic papers across Zotero, Semantic Scholar, and OpenAlex. "
-            "Returns metadata, abstracts, and retrieval options.\n\n"
+            "Search for academic papers across Zotero, Semantic Scholar, OpenAlex and "
+            "Dimensions. Returns metadata, abstracts, and retrieval options.\n\n"
+            "DIMENSIONS (when configured) adds its title/abstract hits to the pool and, "
+            "for every paper with a DOI, its field citation ratio (FCR: citations "
+            "relative to the field-and-year average, 1 = average), recent citations and "
+            "retraction flag. A high FCR gives a small ranking boost among near-equally "
+            "relevant papers; retracted papers are marked and sink. To find papers by "
+            "what their FULL TEXT says (a phrase, a provision, a concept used in the "
+            "body), use search_publication_text instead.\n\n"
             "LEGAL RESEARCH: law reviews mostly have no DOI and rank poorly in general "
             "sources. Clearly legal queries (case names, '... Act 2010', 'judicial review', "
             "'tort', 'law review') switch on law mode automatically; pass domain_hint='law' "
@@ -230,7 +237,7 @@ TOOLS = [
                 },
                 "source": {
                     "type": "string",
-                    "enum": ["all", "semantic_scholar", "openalex", "zotero", "semantic_zotero", "primo", "proquest"],
+                    "enum": ["all", "semantic_scholar", "openalex", "dimensions", "zotero", "semantic_zotero", "primo", "proquest"],
                     "description": (
                         "Which sources to search. 'all' (default) searches Zotero "
                         "(lexical + semantic) + Semantic Scholar + OpenAlex + Primo "
@@ -239,7 +246,9 @@ TOOLS = [
                         "library lexically; 'semantic_zotero' searches it via "
                         "embeddings + cross-encoder rerank. 'primo' searches your "
                         "institution's Ex Libris catalogue. 'proquest' searches only "
-                        "ProQuest Dissertations & Theses, with no cap on theses."
+                        "ProQuest Dissertations & Theses, with no cap on theses. "
+                        "'dimensions' searches only Dimensions' titles and abstracts "
+                        "(it is part of 'all' when configured)."
                     ),
                     "default": "all",
                 },
@@ -392,6 +401,14 @@ TOOLS = [
             "Results include DOIs — pass them to batch_sections to survey structure, "
             "or fetch_fulltext to read specific papers.\n\n"
             "Sorted by citation count (most-cited first) to surface influential work.\n\n"
+            "SOURCES: OpenAlex and, when configured, Dimensions — merged into one list "
+            "and deduplicated (preprint and published versions are one row). Dimensions "
+            "adds citers OpenAlex misses, mostly book chapters, monographs and preprints. "
+            "Each row says which graph(s) list it.\n\n"
+            "FULL-TEXT FILTER: keywords_in='full_text' keeps the citing works whose FULL "
+            "TEXT matches the keywords (Dimensions only) — e.g. works citing a paper that "
+            "also discuss \"Article 22\" in their body. keywords may then use \"exact "
+            "phrases\", AND/OR/NOT and \"near words\"~10.\n\n"
             "Scholarly citers only. When Overton is configured, each listed paper is "
             "marked with how many policy documents cite it, and a footer summarises the "
             "seed paper's own policy citations; search_policy(cites_doi=...) lists them "
@@ -410,6 +427,16 @@ TOOLS = [
                         "Optional keyword filter to narrow citations to a subtopic. "
                         "Example: 'machine learning' to find only ML-related citing papers. "
                         "Omit to get all citations."
+                    ),
+                },
+                "keywords_in": {
+                    "type": "string",
+                    "enum": ["title_abstract", "full_text"],
+                    "default": "title_abstract",
+                    "description": (
+                        "Where keywords must match: 'title_abstract' (default; OpenAlex "
+                        "and Dimensions) or 'full_text' — the citing work's whole text "
+                        "(Dimensions only)."
                     ),
                 },
                 "limit": {
@@ -462,7 +489,8 @@ TOOLS = [
             "Optional keyword filtering narrows the reference list to a subtopic.\n\n"
             "Results include DOIs — pass them to batch_sections to survey structure, "
             "or fetch_fulltext to read specific papers.\n\n"
-            "Sorted by citation count (most-cited first) to surface foundational work."
+            "Sorted by citation count (most-cited first) to surface foundational work.\n\n"
+            "SOURCES: OpenAlex and, when configured, Dimensions, merged and deduplicated."
         ),
         inputSchema={
             "type": "object",
@@ -641,8 +669,11 @@ TOOLS = [
             "BOOKS: fetch_fulltext(isbn=...) reads the library copy first, then open-access "
             "copies of the book (via its DOI), then — if configured — a last-resort fallback "
             "service; the long text is navigable with sections/search_in_article like any "
-            "article. A chapter DOI with no chapter copy anywhere may return the whole volume "
-            "(cached as 'isbn:<13 digits>', flagged whole_volume).\n\n"
+            "article. A chapter (or proceedings paper) DOI that cannot be read on its own "
+            "falls back to the WHOLE BOOK by its ISBN — library copy, the book's DOI through "
+            "the open-access pipeline, Google Books, then the fallback service — returned "
+            "flagged whole_volume with the chapter's title and printed pages, and cached as "
+            "'isbn:<13 digits>' (never under the chapter DOI).\n\n"
             "DEFAULT WORKFLOW (mode='sections' — the default):\n"
             "1. Call with no mode argument — returns headings with TF-IDF keywords "
             "revealing what each section discusses.\n"
@@ -855,6 +886,80 @@ TOOLS = [
             },
             "required": ["url"],
         },
+    ),
+    Tool(
+        name="search_publication_text",
+        description=(
+            "Search the FULL TEXT of ~70% of the scholarly literature (Dimensions), "
+            "including closed-access papers, to find works by what their BODY says — "
+            "not only their title and abstract. Use it to find:\n"
+            "  • who uses a term, phrase or concept: query='\"agonistic machine learning\"'\n"
+            "  • papers discussing a provision or case: query='\"Article 22\" AND GDPR AND "
+            "\"meaningful information\"'\n"
+            "  • words near each other: query='\"cookie banner dark patterns\"~15' "
+            "(all words within 15 words of each other)\n"
+            "  • how a citing literature engages with a paper: cites_doi='10.x/y' with a "
+            "query — only works citing that DOI whose text matches\n"
+            "  • papers like a passage: similar_to='<a paragraph>' (concept-based, no query)\n\n"
+            "Query language: \"exact phrase\", AND (default between words), OR, NOT, "
+            "brackets, wildcard suffix (regulat*), \"words\"~N proximity. Operators "
+            "in capitals.\n\n"
+            "Ranked by Dimensions' text relevance (not reranked): body-text matches can "
+            "be tangential, so read abstracts before relying on a hit. The total count "
+            "is meaningful (how widely a phrase is used); by_year=true shows its use "
+            "per year. Dimensions returns NO snippet of where the text matched: to see "
+            "the passage, fetch_fulltext(doi=...) then search_in_article(doi=..., "
+            "terms=[...]).\n\n"
+            "For topic searches by keyword use search_papers, which merges several "
+            "sources and reranks by relevance."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Full-text query (phrases, AND/OR/NOT, ~N proximity, wildcards).",
+                },
+                "cites_doi": {
+                    "type": "string",
+                    "description": "Only works that cite this DOI. Without a query, lists its citers.",
+                },
+                "similar_to": {
+                    "type": "string",
+                    "description": "A passage (a sentence to a few paragraphs): find publications on the same concepts. Replaces query.",
+                },
+                "search_in": {
+                    "type": "string",
+                    "enum": ["full_text", "full_text_exact", "title_abstract", "title"],
+                    "default": "full_text",
+                    "description": (
+                        "'full_text' (default; stemmed), 'full_text_exact' (no stemming — "
+                        "exact word forms, names, codes), 'title_abstract', 'title'."
+                    ),
+                },
+                "types": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["article", "chapter", "proceeding", "monograph", "preprint", "book"]},
+                    "description": "Only these publication types.",
+                },
+                "start_year": {"type": "integer"},
+                "end_year": {"type": "integer"},
+                "sort": {
+                    "type": "string",
+                    "enum": ["relevance", "citations"],
+                    "default": "relevance",
+                },
+                "by_year": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Add the number of matching works per year.",
+                },
+                "limit": {"type": "integer", "default": 15, "description": "Max results (max 50)."},
+                "offset": {"type": "integer", "default": 0, "description": "Skip this many (paging)."},
+            },
+            "required": [],
+        },
+        annotations={"readOnlyHint": True},
     ),
     Tool(
         name="search_policy",
@@ -1716,6 +1821,8 @@ async def list_tools() -> list[Tool]:
     from . import google_books
     if not google_books.available():
         hidden.add("search_books")
+    if not dimensions.available():
+        hidden.add("search_publication_text")
     return [t for t in TOOLS if t.name not in hidden]
 
 
@@ -1748,6 +1855,8 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> Any:
             return await _handle_fetch_document(arguments)
         elif name == "search_policy":
             return await _handle_search_policy(arguments)
+        elif name == "search_publication_text":
+            return await _handle_search_publication_text(arguments)
         elif name == "search_and_read":
             return await _handle_search_and_read(arguments)
         elif name == "find_pdf_urls":
@@ -2266,7 +2375,9 @@ def _render_search_hit(i: int, r, current_year: int) -> str:
         badges.append("★ IN ZOTERO")
     if r.has_oa_pdf:
         badges.append("OA")
-    if r.scite and r.scite.retracted:
+    if r.retracted:
+        badges.append("RETRACTED")
+    elif r.scite and r.scite.retracted:
         badges.append("RETRACTED?")
     _wt = (r.work_type or "").lower()
     if _wt == "book-chapter":
@@ -2303,6 +2414,13 @@ def _render_search_hit(i: int, r, current_year: int) -> str:
         text += f"    {_isbn_label}: {', '.join(r.isbns[:3])}\n"
     if r.policy_citations:
         text += f"    Policy: cited by {r.policy_citations} policy document(s) (Overton)\n"
+    if r.fcr is not None or r.recent_citations:
+        _dm = []
+        if r.fcr is not None:
+            _dm.append(f"FCR {r.fcr:g}")
+        if r.recent_citations:
+            _dm.append(f"{r.recent_citations:,} citations in the last 2 years")
+        text += f"    Dimensions: {' · '.join(_dm)}\n"
     text += f"    Sources: {', '.join(r.found_in)}\n"
     if r.semantic_similarity is not None:
         text += f"    Relevance: {r.semantic_similarity:.3f}\n"
@@ -2607,6 +2725,10 @@ async def _handle_get_paper(args: dict) -> list[TextContent]:
         asyncio.ensure_future(overton.uptake_line_or_none(identifier))
         if overton.available() and "10." in identifier else None
     )
+    dims_task = (
+        asyncio.ensure_future(dimensions.metrics_line_or_none(identifier))
+        if dimensions.available() and "10." in identifier else None
+    )
     info = await core_paper.get_paper(identifier)
     doi = info.doi or identifier
 
@@ -2669,6 +2791,12 @@ async def _handle_get_paper(args: dict) -> list[TextContent]:
 
     if uptake_task is None and info.doi and overton.available():
         uptake_task = asyncio.ensure_future(overton.uptake_line_or_none(info.doi))
+    if dims_task is None and info.doi and dimensions.available():
+        dims_task = asyncio.ensure_future(dimensions.metrics_line_or_none(info.doi))
+    if dims_task is not None:
+        dims_line = await dims_task
+        if dims_line:
+            text += "\n" + dims_line + "\n"
     if uptake_task is not None:
         uptake = await uptake_task
         if uptake:
@@ -2807,18 +2935,24 @@ def _format_citations_result(result, policy: dict[str, int] | None = None) -> st
     """
     from .core.types import CitationsResult  # local import to avoid top-level circular import
 
+    _names = {"openalex": "OpenAlex", "dimensions": "Dimensions"}
+    totals = ", ".join(f"{_names.get(k, k)} {v:,}" for k, v in (result.totals or {}).items())
+    notes = "".join(f"\nNote: {n}" for n in (result.notes or []))
     if not result.items:
         return (
             f"No {result.direction} found for DOI: {result.doi}\n"
-            f"(Total count from OpenAlex: {result.total})"
+            f"(Total count: {totals or result.total})" + notes
         )
 
     lines = [
         f"{result.direction.title()} for DOI: {result.doi}",
-        f"Showing {len(result.items)} of {result.total:,} total",
-        "=" * 60,
-        "",
+        f"Showing {len(result.items)} of {result.total:,} total"
+        + (f" ({totals}; merged, one row per work)" if len(result.totals or {}) > 1 else
+           f" ({totals})" if totals else ""),
     ]
+    if notes:
+        lines.append(notes.strip())
+    lines += ["=" * 60, ""]
     for i, item in enumerate(result.items):
         authors_str = ", ".join(n for n in item.authors[:4] if n)
         if len(item.authors) > 4:
@@ -2832,7 +2966,14 @@ def _format_citations_result(result, policy: dict[str, int] | None = None) -> st
         lines.append(f"    Year: {item.year or '?'}")
         if item.venue:
             lines.append(f"    Venue: {item.venue}")
-        lines.append(f"    Citations: {item.cited_by_count:,}")
+        _cl = f"    Citations: {item.cited_by_count:,}"
+        if item.fcr is not None:
+            _cl += f"  |  FCR {item.fcr:g}"
+        lines.append(_cl)
+        if item.work_type in ("book-chapter", "book", "edited-book", "monograph"):
+            lines.append(f"    Type: {item.work_type}" + (f"  |  ISBN {item.isbns[0]}" if item.isbns else ""))
+        if item.sources == ["dimensions"] and len(result.totals or {}) > 1:
+            lines.append("    Found by: Dimensions only")
         if item.doi:
             lines.append(f"    DOI: {item.doi}")
             n = (policy or {}).get(overton.normalize_doi(item.doi))
@@ -2904,6 +3045,7 @@ async def _handle_get_citations(args: dict) -> list[TextContent]:
     result = await core_citations.get_citations(
         doi,
         keywords=keywords,
+        keywords_in=args.get("keywords_in") or "title_abstract",
         limit=limit,
         start_year=start_year,
         end_year=end_year,
@@ -3898,6 +4040,98 @@ async def _policyfile_section(task, n: int, seen_titles: set[str] | None = None,
             lines.append(f"    ProQuest record: {r.page_url}")
         lines.append("")
     return "\n".join(lines) + "\n"
+
+
+async def _handle_search_publication_text(args: dict) -> list[TextContent]:
+    """Dimensions full-text / citing / similar search, formatted like search_papers."""
+    try:
+        from .core import search as core_search
+    except ImportError:
+        from academic_mcp.core import search as core_search
+
+    if not dimensions.available():
+        return [TextContent(type="text", text="search_publication_text needs DIMENSIONS_API_KEY.")]
+    query = (args.get("query") or "").strip()
+    cites_doi = (args.get("cites_doi") or "").strip()
+    similar_to = (args.get("similar_to") or "").strip()
+    limit = max(1, min(int(args.get("limit") or 15), 50))
+    offset = max(0, int(args.get("offset") or 0))
+    start_year, end_year = args.get("start_year"), args.get("end_year")
+    types = args.get("types") or None
+    search_in = args.get("search_in") or "full_text"
+    if not (query or cites_doi or similar_to):
+        return [TextContent(type="text", text="Give a query, cites_doi or similar_to.")]
+    header = ""
+    try:
+        if similar_to:
+            page = await dimensions.similar(similar_to, limit=limit + offset, start_year=start_year,
+                                            end_year=end_year, types=types)
+            page.pubs = page.pubs[offset:]
+            header = "Publications similar to the passage (Dimensions, concept-based)"
+        else:
+            cites_id = None
+            if cites_doi:
+                seed = await dimensions.lookup_doi(cites_doi)
+                if seed is None:
+                    return [TextContent(type="text", text=(
+                        f"{cites_doi} is not in Dimensions, so its citers cannot be searched there. "
+                        f"get_citations(doi=\"{cites_doi}\") uses OpenAlex."))]
+                cites_id = seed.id
+            expr = dimensions.raw_expression(query) if query else ""
+            page = await dimensions.search(
+                expr, index=search_in, limit=limit, skip=offset, start_year=start_year,
+                end_year=end_year, types=types, cites_id=cites_id,
+                by_year=bool(args.get("by_year")),
+                sort="times_cited" if args.get("sort") == "citations" else "relevance",
+            )
+            where = {"full_text": "full text", "full_text_exact": "full text (exact forms)",
+                     "title_abstract": "titles and abstracts", "title": "titles"}.get(search_in, search_in)
+            header = (f"Works matching {query!r} in their {where}" if query else "Works")
+            if cites_doi:
+                header += f", citing {cites_doi}"
+            header += " (Dimensions)"
+    except dimensions.DimensionsError as e:
+        return [TextContent(type="text", text=f"Dimensions: {dimensions.redact(str(e))}\n"
+                            "Query syntax: \"exact phrase\", AND/OR/NOT in capitals, (brackets), "
+                            "regulat* (suffix wildcard), \"words near each other\"~10.")]
+
+    zot_index = await zotero.get_doi_index()
+    hits = [core_search.dimensions_hit(p, zot_index) for p in page.pubs]
+    # Collapse preprint/published versions of one work (common for SSRN).
+    seen: dict[str, Any] = {}
+    deduped = []
+    for h in hits:
+        k = core_search.normalize_title(h.title)
+        if k and k in seen:
+            other = seen[k]
+            if h.doi and other.doi and not core_search._is_preprint_doi(other.doi) \
+                    and (h.work_type == "posted-content" or core_search._is_preprint_doi(h.doi)):
+                continue
+            if other.work_type == "posted-content" and h.work_type != "posted-content":
+                deduped[deduped.index(other)] = h
+                seen[k] = h
+            continue
+        if k:
+            seen[k] = h
+        deduped.append(h)
+
+    from datetime import datetime as _dt
+    year = _dt.now().year
+    text = f"{header}: {page.total:,} in all; showing {offset + 1}–{offset + len(page.pubs)}"
+    if len(deduped) < len(hits):
+        text += f" ({len(hits) - len(deduped)} preprint duplicate(s) folded)"
+    text += "\n"
+    if page.by_year:
+        text += "Per year: " + ", ".join(f"{y}: {n}" for y, n in page.by_year[:25]) + "\n"
+    if query and search_in.startswith("full_text"):
+        text += ("No passage is returned: fetch_fulltext(doi=...) then search_in_article(doi=..., "
+                 "terms=[...]) shows where it matches.\n")
+    text += "=" * 60 + "\n\n"
+    for i, h in enumerate(deduped):
+        text += _render_search_hit(offset + i, h, year)
+    if page.total > offset + len(page.pubs):
+        text += f"More: offset={offset + len(page.pubs)}.\n"
+    return [TextContent(type="text", text=text)]
 
 
 async def _handle_search_policy(args: dict) -> list[TextContent] | CallToolResult:

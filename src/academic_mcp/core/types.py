@@ -100,6 +100,16 @@ class SearchHit(BaseModel):
     openalex_id: str | None = None
     # Policy documents citing this work (Overton); None when not looked up.
     policy_citations: int | None = None
+    # Dimensions: publication id, field citation ratio (1 = field/year
+    # average), relative citation ratio, citations in the last two years, and
+    # its retraction flag. None when the work was not looked up there.
+    dimensions_id: str | None = None
+    fcr: float | None = None
+    rcr: float | None = None
+    recent_citations: int | None = None
+    retracted: bool | None = None
+    # Ranking prior from Dimensions metrics (added to semantic_similarity).
+    dimensions_adjust: float | None = None
 
     model_config = ConfigDict(extra="forbid")
 
@@ -163,6 +173,11 @@ class CitationWorkItem(BaseModel):
     cited_by_count: int = 0
     abstract: str | None = None
     in_zotero: bool = False
+    # Which graphs list this link: "openalex", "dimensions".
+    sources: list[str] = []
+    work_type: str | None = None
+    fcr: float | None = None
+    isbns: list[str] = []
 
 
 class CitationsResult(BaseModel):
@@ -172,6 +187,10 @@ class CitationsResult(BaseModel):
     items: list[CitationWorkItem]
     dropped: int = 0
     error: str | None = None
+    # Totals per graph ("openalex", "dimensions"); `total` is the larger.
+    totals: dict[str, int] = {}
+    # Notes on how the list was built (e.g. a source that failed).
+    notes: list[str] = []
 
 
 class CitationTreeResult(BaseModel):

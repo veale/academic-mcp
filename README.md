@@ -28,6 +28,8 @@ An MCP server that searches academic papers and books, fetches full text (by DOI
 │  │                        DOI/ISBN; shown when it is configured) │
 │  ├── fetch_document      (any PDF/Word/PPT/Excel URL → Markdown)  │
 │  ├── search_policy       (Overton: policy docs + policy uptake)  │
+│  ├── search_publication_text (Dimensions: body-text phrase,      │
+│  │                        proximity, cites-and-mentions, similar)│
 │  ├── search_in_article   (BM25 search + dispersion heatmap)      │
 │  ├── search_in_corpus    (ranked passages across many cached PDFs)│
 │  ├── search_and_read     (combined search → full text)           │
@@ -210,6 +212,66 @@ costs one call. The key is personal (in the Overton app, use Export →
 "Generate API call") and is redacted from all output and logs. When no key is
 set, `search_policy` is hidden from the tool list.
 
+## Dimensions: full-text search, a second citation graph, field-normalised metrics
+
+With `DIMENSIONS_API_KEY` set, the server uses the
+[Dimensions](https://www.dimensions.ai) API (Digital Science). Dimensions
+holds ~150M publications with references and, for about 70% of them, the full
+text, including closed-access work. It searches that text even when the text
+cannot be viewed. It was measured against the sources already used here
+(OpenAlex, Semantic Scholar, Unpaywall) on legal and technical queries
+before integration:
+
+| What | Finding | Used for |
+|---|---|---|
+| Body-text search | Phrases, AND/OR/NOT, wildcards and proximity over full text; finds papers that *use* a term in the body (e.g. 225 for `"agonistic machine learning"`, from the paper that coined it). No other source here can do this. No snippet of the match is returned. | `search_publication_text` |
+| Title/abstract search | Most of its top results are absent from OpenAlex's top 25 for the same query | an extra source in `search_papers` |
+| Citations | Union with OpenAlex adds ~10–20% more citing works, mostly book chapters, monographs and preprints; can also filter citers by *their full text* | `get_citations` / `get_references` / `get_citation_tree` |
+| Metrics | Field citation ratio (1 = field-and-year average), citations in the last two years, retraction flag | result lines, `get_paper`, ranking prior |
+| Book context | `isbn` and `book_doi` of the volume a chapter is in | ISBNs on chapter hits; chapter → whole-book fetch |
+| PDF links | `linkout` equals the Unpaywall location for every OA work sampled | not used (no gain) |
+
+- **`search_publication_text`** — `query` in Dimensions' query language:
+  `"exact phrase"`, `AND` (the default between words), `OR`, `NOT`, brackets,
+  `regulat*`, `"words near each other"~10`. `search_in` picks the full text
+  (stemmed or exact forms), titles and abstracts, or titles. `cites_doi`
+  keeps only works citing that DOI ("who cites X *and* discusses Y in the
+  body"). `similar_to` takes a passage instead of a query (concept-based
+  similarity). `by_year=true` adds counts per year, which shows how a term's
+  use has spread. Results are in Dimensions' text-relevance order and are not
+  reranked. Preprint and published versions of one work are folded together.
+  To see where a hit matches, fetch it and use `search_in_article`.
+- **`search_papers`** adds Dimensions' title/abstract hits to the pool
+  (`source='dimensions'` for those alone; `DIMENSIONS_IN_SEARCH=false` turns
+  it off). Every candidate with a DOI gets Dimensions' metrics in one batch
+  call (up to 400 DOIs) that runs alongside the reranker. Each result shows
+  `Dimensions: FCR …`, and retracted works are tagged `[RETRACTED]`. Long
+  keyword queries that match too little with all terms are retried with any
+  term. `author:Name` filters on the returned authors.
+- **Ranking prior.** After the reranker, each result's relevance score gets
+  `DIMENSIONS_RANK_WEIGHT × min(1, ln(1+FCR)/ln(101))`, at most
+  `DIMENSIONS_RANK_WEIGHT` (default 0.03). FCR 1 earns 15% of it, FCR 10 half,
+  and FCR 100 or more all of it. Works under two years old have no FCR yet and
+  are treated as field average. The bonus reorders near-ties, not clear
+  differences in relevance. Retracted works go below all others in their list.
+- **Citation tools** query OpenAlex and Dimensions together and merge them.
+  Rows are matched on DOI, or on title and year when a preprint meets its
+  published version. Each row keeps the OpenAlex id, the higher citation count
+  and the FCR. Rows found only in Dimensions are marked, and the header shows
+  both totals. `get_citations(keywords_in='full_text')` filters citers by their
+  full text (Dimensions only). If either source fails, the other still answers
+  and a note says so.
+- **`get_paper`** adds a `Dimensions:` line (citations, recent citations, FCR,
+  retraction).
+
+The API allows 30 requests a minute per IP. All calls go through one
+sliding-window limiter (27 a minute), and the sign-in token is reused for 90
+minutes and renewed on a 401. Queries and DOI lookups are cached for six
+hours, including DOIs Dimensions does not have. A typical `search_papers` call
+uses two requests and `get_citations` two. The key is redacted from errors and
+logs. Without a key, `search_publication_text` is hidden and everything else
+behaves as before.
+
 ## Books
 
 ### Finding books: `search_books` (Google Books, opt-in)
@@ -255,6 +317,19 @@ hyphens allowed — reads a whole book, trying in order:
 The text is checked against the book's record (Crossref, else Google Books),
 cached under `isbn:<ISBN-13>`, and navigated like any article
 (`mode='sections'`, `search_in_article(doi='isbn:...')`).
+
+### Chapters fall back to the whole book
+
+When `fetch_fulltext(doi=...)` cannot read a book chapter or proceedings
+paper on its own, it tries the book that contains it, by ISBN, through the
+route above. That covers a library copy of the book, an open-access copy of
+the whole book under the book's DOI, Google Books and the fallback service.
+The ISBNs come from the chapter's Crossref record, or from Dimensions when
+Crossref has none. The result is checked against the *book's* record and
+cached under `isbn:`, never under the chapter DOI. It comes back flagged
+`whole_volume`, with the chapter's title and printed pages and a pointer to
+`search_in_article(doi='isbn:...')` to find it. If the book cannot be read
+either, the failure message lists what was tried for each ISBN.
 
 ## Fallback service
 
@@ -487,6 +562,14 @@ These are only relevant when running `--transport sse`. Ignored in stdio mode.
 |---|---|---|
 | `GOOGLE_BOOKS_API_KEY` | *(empty)* | Google Books API key (Google Cloud console → enable "Books API"). Enables `search_books` and ISBN metadata lookups. |
 | `GOOGLE_BOOKS_ENABLED` | `true` if a key is set | Set `true` to use the API without a key (low anonymous quota), `false` to switch it off. |
+
+### Dimensions (optional)
+
+| Variable | Default | Description |
+|---|---|---|
+| `DIMENSIONS_API_KEY` | *(empty)* | Dimensions API key. Enables `search_publication_text`, Dimensions hits and metrics in `search_papers`, merged citations, and ISBNs for chapters. |
+| `DIMENSIONS_IN_SEARCH` | `true` | Add Dimensions' title/abstract hits to `search_papers` (`source='dimensions'` works either way). |
+| `DIMENSIONS_RANK_WEIGHT` | `0.03` | Largest relevance bonus for a high field citation ratio; `0` turns the prior off (retracted works still sink). |
 
 ### Fallback service (optional)
 
@@ -1383,7 +1466,7 @@ The `author:` prefix is translated to Primo's `creator,contains` format. `title:
 
 ### How results are ranked
 
-`search_papers` queries Zotero, Semantic Scholar, OpenAlex, and Primo (if configured), deduplicates by DOI, then sorts by a composite score:
+With a reranker configured (the default), `search_papers` sorts by the reranker's relevance score within two tiers (in Zotero first), plus the small [Dimensions prior](#dimensions-full-text-search-a-second-citation-graph-field-normalised-metrics) for field citation ratio. Retracted works go last. Without a reranker it queries Zotero, Semantic Scholar, OpenAlex, Dimensions and Primo (if configured), deduplicates by DOI, then sorts by a composite score:
 
 1. **In Zotero** — papers you already own surface first (instant full-text retrieval).
 2. **Open access available** — papers the server can actually fetch.

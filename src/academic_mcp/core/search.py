@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import time
 
@@ -1002,6 +1003,14 @@ async def search_papers(
             ))
         return out
 
+    async def fetch_dimensions() -> list[SearchHit]:
+        from .. import dimensions
+
+        page = await asyncio.wait_for(dimensions.search_keywords(
+            query, limit=per_source_limit, start_year=start_year, end_year=end_year,
+        ), timeout=12)
+        return [dimensions_hit(p, zot_index) for p in page.pubs]
+
     async def fetch_primo() -> list[SearchHit]:
         primo_results = await apis.primo_search(
             query, limit=per_source_limit,
@@ -1105,6 +1114,12 @@ async def search_papers(
             )
     if source in ("all", "primo") and (config.primo_domain and config.primo_vid):
         tasks["primo"] = asyncio.ensure_future(_timed("primo", fetch_primo()))
+    # Dimensions: title/abstract search. Skipped with a venue filter (OpenAlex
+    # resolves venues to source ids; Dimensions' journal titles differ).
+    from .. import dimensions as _dims
+    if (_dims.available() and not venue
+            and (source == "dimensions" or (source == "all" and config.dimensions_in_search))):
+        tasks["dimensions"] = asyncio.ensure_future(_timed("dimensions", fetch_dimensions()))
     if (
         domain_hint == "law"
         and source in ("all", "primo")
@@ -1133,6 +1148,7 @@ async def search_papers(
         "semantic_scholar",
         "openalex",
         "openalex_law",
+        "dimensions",
         "primo",
         "primo_law",
         "heinonline",
@@ -1245,6 +1261,7 @@ async def search_papers(
             existing.zotero_group_id = rec.zotero_group_id
         if rec.in_zotero and not existing.in_zotero:
             existing.in_zotero = True
+        apply_dimensions_fields(existing, rec)
 
     for src_name in priority:
         for rec in by_source.get(src_name, []):
@@ -1298,8 +1315,19 @@ async def search_papers(
     # sees the natural-language intent (semantic_queries) — never the keyword
     # recall string, which would score relevance poorly.
     _t_rerank = time.perf_counter()
+    from .. import dimensions as _dims_mod
+    _enrich = (
+        asyncio.ensure_future(_timed("dimensions_metrics", enrich_with_dimensions(results)))
+        if _dims_mod.available() else None
+    )
     results = await rerank_results(semantic_queries, results)
     _timings["rerank"] = time.perf_counter() - _t_rerank
+    if _enrich is not None:
+        try:
+            await _enrich
+        except Exception as e:
+            logger.info("Dimensions metrics skipped: %s", _dims_mod.redact(str(e)))
+        results = apply_dimensions_prior(results)
 
     # ── Optional Scite enrichment + retraction-aware re-sort ────────
     _t_scite = time.perf_counter()
@@ -1343,7 +1371,8 @@ async def search_papers(
                 key=lambda r: (
                     0 if r.scite and r.scite.retracted else 1,
                     1 if r.in_zotero else 0,
-                    (r.semantic_similarity or 0.0) + (r.scite_adjust or 0.0),
+                    (r.semantic_similarity or 0.0) + (r.scite_adjust or 0.0)
+                    + (r.dimensions_adjust or 0.0),
                     r.citations or 0,
                 ),
                 reverse=True,
@@ -1389,6 +1418,126 @@ async def search_papers(
     except Exception as e:
         logger.debug("Prewarm scheduling failed: %s", e)
 
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Dimensions: hits, merged fields, metrics and the ranking prior
+# ---------------------------------------------------------------------------
+
+def dimensions_hit(p, zot_index: set[str] | None = None) -> SearchHit:
+    """A SearchHit from a dimensions.DimPub."""
+    from .. import zotero
+    from ..fallback_service import normalize_isbn
+
+    doi_norm = zotero._normalize_doi(p.doi) if p.doi else None
+    ctype = p.crossref_type
+    isbns = [i for i in dict.fromkeys(normalize_isbn(x) for x in p.isbns) if i] \
+        if ctype in _ISBN_TYPES else []
+    return SearchHit(
+        title=p.title or "Untitled",
+        authors=p.authors[:5],
+        year=p.year,
+        doi=p.doi or None,
+        abstract=p.abstract or None,
+        citations=p.times_cited,
+        venue=p.venue or None,
+        found_in=["dimensions"],
+        in_zotero=bool(doi_norm and zot_index and doi_norm in zot_index),
+        has_oa_pdf=p.is_oa,
+        s2_id=None,
+        work_type=ctype or None,
+        container_title=(p.book_title or None) if ctype == "book-chapter" else None,
+        isbns=isbns,
+        dimensions_id=p.id or None,
+        fcr=p.fcr,
+        rcr=p.rcr,
+        recent_citations=p.recent_citations,
+        retracted=p.retracted,
+    )
+
+
+def apply_dimensions_fields(existing: SearchHit, rec: SearchHit) -> None:
+    """Carry Dimensions' fields from *rec* onto *existing* where missing."""
+    for name in ("dimensions_id", "fcr", "rcr", "recent_citations"):
+        if getattr(existing, name) is None and getattr(rec, name) is not None:
+            setattr(existing, name, getattr(rec, name))
+    if rec.retracted:
+        existing.retracted = True
+    elif existing.retracted is None and rec.retracted is not None:
+        existing.retracted = rec.retracted
+    if rec.has_oa_pdf and "dimensions" in rec.found_in and not existing.has_oa_pdf:
+        existing.has_oa_pdf = True
+
+
+async def enrich_with_dimensions(hits: list[SearchHit], cap: int = 120) -> None:
+    """Field citation ratio, retraction flag and volume ISBNs for hits with a
+    DOI that Dimensions did not return itself: one call for up to 400 DOIs."""
+    from .. import dimensions
+    from ..fallback_service import normalize_isbn
+
+    todo = [h for h in hits if h.doi and h.dimensions_id is None][:cap]
+    if not todo:
+        return
+    found = await asyncio.wait_for(dimensions.by_dois([h.doi for h in todo]), timeout=8)
+    for h in todo:
+        p = found.get(dimensions.normalize_doi(h.doi))
+        if p is None:
+            continue
+        h.dimensions_id = p.id
+        h.fcr, h.rcr, h.recent_citations = p.fcr, p.rcr, p.recent_citations
+        h.retracted = p.retracted
+        if not h.isbns and p.isbns and (h.work_type or p.crossref_type) in _ISBN_TYPES:
+            h.isbns = [i for i in dict.fromkeys(normalize_isbn(x) for x in p.isbns) if i]
+
+
+def dimensions_adjust(hit: SearchHit, weight: float) -> float:
+    """Ranking prior from Dimensions, added to the reranker's 0-1 score.
+
+    * Field citation ratio, log-scaled and capped: FCR 1 (field average)
+      earns 15% of ``weight``, FCR 10 half, FCR 100 or more all of it. Works
+      under two years old have no FCR yet and get the field-average share,
+      so they are not punished for being new.
+    * A retracted work loses 0.25, the same as a Scite retraction notice.
+
+    The bonus is small next to reranker gaps (Cohere's scores spread across
+    0-1), so it reorders near-ties rather than overriding relevance.
+    """
+    if hit.retracted:
+        return -0.25
+    if weight <= 0 or hit.dimensions_id is None:
+        return 0.0
+    fcr = hit.fcr
+    if fcr is None:
+        try:
+            recent = int(hit.year or 0) >= time.localtime().tm_year - 1
+        except (TypeError, ValueError):
+            recent = False
+        fcr = 1.0 if recent else 0.0
+    return round(weight * min(1.0, math.log1p(max(0.0, fcr)) / math.log1p(100.0)), 4)
+
+
+def apply_dimensions_prior(results: list[SearchHit]) -> list[SearchHit]:
+    """Re-sort reranked results with the Dimensions prior (tiers unchanged)."""
+    from ..config import config
+
+    weight = config.dimensions_rank_weight
+    touched = False
+    for r in results:
+        adj = dimensions_adjust(r, weight)
+        r.dimensions_adjust = adj or None
+        touched = touched or bool(adj)
+    if not touched:
+        return results
+    if any(r.semantic_similarity is not None for r in results):
+        results.sort(key=lambda r: (
+            1 if r.in_zotero else 0,
+            0 if r.retracted else 1,
+            (r.semantic_similarity or 0.0) + (r.dimensions_adjust or 0.0),
+        ), reverse=True)
+    else:
+        # No reranker scores: only move retracted works to the end.
+        results.sort(key=lambda r: 0 if r.retracted else 1, reverse=True)
     return results
 
 

@@ -2820,6 +2820,92 @@ async def verified_cached(doi: str) -> "text_cache.CachedArticle | None":
         _ctx.reset(token)
 
 
+async def _volume_isbns(doi: str) -> tuple[list[str], dict]:
+    """ISBNs of the book a chapter / proceedings paper is in, and part details.
+
+    Crossref first (type, ISBNs, pages); Dimensions when Crossref has no ISBN.
+    Empty for anything that is not part of a volume. Never raises.
+    """
+    part: dict = {}
+    isbns: list[str] = []
+    try:
+        work = await apis.crossref_work(doi) or {}
+    except Exception:
+        work = {}
+    ctype = (work.get("type") or "").lower()
+    if work:
+        part = {"title": (work.get("title") or [""])[0],
+                "pages": work.get("page") or "",
+                "book_title": (work.get("container-title") or [""])[0]}
+        if ctype not in _VOLUME_PARTS or ctype == "proceedings":
+            return [], part
+        isbns = list(work.get("ISBN") or [])
+    if not isbns:
+        from .. import dimensions
+        if dimensions.available():
+            try:
+                pub = await asyncio.wait_for(dimensions.lookup_doi(doi), 8)
+            except Exception:
+                pub = None
+            if pub is not None and pub.type in ("chapter", "proceeding") and (not ctype or ctype in _VOLUME_PARTS):
+                isbns = list(pub.isbns)
+                part.setdefault("title", pub.title)
+                part["book_title"] = part.get("book_title") or pub.book_title
+    return [i for i in dict.fromkeys(fallback_service.normalize_isbn(x) for x in isbns) if i], part
+
+
+async def _whole_volume_fallback(
+    doi: str, failed: FetchedArticle, mode, section, range_start, range_end, use_proxy, pages,
+) -> FetchedArticle | None:
+    """A chapter that could not be read: try the whole book by ISBN.
+
+    The book goes through the ISBN route (library copy, the book's DOI through
+    the whole pipeline, Google Books, the fallback service), checked against
+    the BOOK's own record and cached under ``isbn:``, never under the chapter
+    DOI. Returns the book with a note saying where the chapter is, or None
+    (and adds what was tried to *failed*'s hints).
+    """
+    isbns, part = await _volume_isbns(doi)
+    if not isbns:
+        return None
+    ctx = _current_ctx()
+    outer_expected = ctx.expected
+    notes = []
+    try:
+        for isbn in isbns[:3]:
+            ctx.expected = {}
+            cached = text_cache.get_cached(f"isbn:{isbn}")
+            if cached is not None:
+                result = _apply_mode_filter(cached, mode, section, range_start, range_end)
+            else:
+                result = await _fetch_by_isbn(isbn, mode, section, range_start, range_end, pages, use_proxy)
+            if not result.error:
+                where = part.get("title") or doi
+                if part.get("pages"):
+                    where += f"', printed pages {part['pages']}"
+                else:
+                    where += "'"
+                result.metadata = {**(result.metadata or {}), "whole_volume": True, "part_doi": doi,
+                                   "part_title": part.get("title") or "", "part_pages": part.get("pages") or "",
+                                   "isbn": isbn, "resolved_via": "chapter DOI → volume ISBN"}
+                result.content_warnings = list(result.content_warnings) + [
+                    f"whole_volume: the chapter {doi} could not be read on its own, so this is the "
+                    f"whole book (ISBN {isbn}) containing '{where}. Find it with mode='sections' or "
+                    f"search_in_article(doi='isbn:{isbn}', terms=[...]); cite the chapter, not the book."
+                ]
+                return result
+            notes.append(f"ISBN {isbn}: {(result.error or '').strip().splitlines()[0][:160]}")
+    except Exception as exc:
+        logger.warning("Whole-volume fallback for %s failed: %s", doi, exc)
+        notes.append(f"error: {exc}")
+    finally:
+        ctx.expected = outer_expected
+    failed.failure_hints = list(failed.failure_hints) + [
+        "\nAlso tried the whole book this chapter is in: " + "; ".join(notes) + "\n"
+    ]
+    return None
+
+
 async def fetch_article(
     identifier: ArticleId, mode="sections", section=None, range_start=None,
     range_end=None, use_proxy=False, pages=None, source="auto", _original_ssrn_doi=None,
@@ -2853,6 +2939,16 @@ async def fetch_article(
         result = await _fetch_article(identifier, mode, section, range_start, range_end,
                                       use_proxy, pages, source, _original_ssrn_doi,
                                       fallback_file=fallback_file)
+        # A chapter nobody serves on its own may still be readable as part of
+        # its book: try the volume by ISBN before giving up.
+        if (result.error and not result.source and not fallback_file and source != "html"
+                and _is_real_doi(result.doi or identifier.doi or "")):
+            volume = await _whole_volume_fallback(
+                result.doi or identifier.doi, result, mode, section, range_start, range_end,
+                use_proxy, pages,
+            )
+            if volume is not None:
+                result = volume
     finally:
         pdf_fetcher.attempt_log.reset(attempts_token)
         _ctx.reset(token)

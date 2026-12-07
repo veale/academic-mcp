@@ -37,6 +37,21 @@ def proquest_off(monkeypatch):
     monkeypatch.setattr(config, "proquest_enabled", False)
 
 
+@pytest.fixture(autouse=True)
+def dimensions_off(monkeypatch):
+    """No live Dimensions calls: tests that exercise it set a key back."""
+    from academic_mcp.config import config
+    monkeypatch.setattr(config, "dimensions_api_key", "")
+
+
+@pytest.fixture(autouse=True)
+def offline_volume_isbns(monkeypatch):
+    """A failed chapter fetch looks up its book's ISBN on Crossref; keep that
+    offline. Tests of the whole-volume fallback patch it themselves."""
+    from academic_mcp.core import fetch
+    monkeypatch.setattr(fetch, "_volume_isbns", AsyncMock(return_value=([], {})))
+
+
 @pytest.fixture
 def mock_aiosqlite_connection():
     """Create a mock aiosqlite connection with proper row factory."""

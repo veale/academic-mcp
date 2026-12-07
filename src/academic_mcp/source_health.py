@@ -155,6 +155,15 @@ async def _overton() -> str:
     return f"{len(results)} documents"
 
 
+async def _dimensions() -> str:
+    from . import dimensions
+    if not dimensions.available():
+        raise Skip("DIMENSIONS_API_KEY not set")
+    pub = await dimensions.lookup_doi("10.1093/idpl/ipx005")
+    assert pub and pub.times_cited, "no record for a known DOI (key expired or revoked?)"
+    return f"{pub.id}, cited {pub.times_cited}"
+
+
 async def _zotero_web_api() -> str:
     from .zotero import _web_api_get, zot_config
     if not zot_config.web_api_available:
@@ -227,6 +236,7 @@ QUICK: dict[str, Probe] = {
     "heinonline": _heinonline,
     "proquest": _proquest,
     "overton": _overton,
+    "dimensions": _dimensions,
     "zotero_web_api": _zotero_web_api,
     "scrapling": _scrapling,
     "fallback_service": _fallback_service,

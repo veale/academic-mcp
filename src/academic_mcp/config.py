@@ -164,6 +164,22 @@ class Config:
         default_factory=lambda: os.getenv("OVERTON_API_KEY", "").strip()
     )
 
+    # ── Dimensions (full-text search, citations, field-normalised metrics) ──
+    # Key from app.dimensions.ai (API access); 30 requests/minute per IP.
+    dimensions_api_key: str = field(
+        default_factory=lambda: os.getenv("DIMENSIONS_API_KEY", "").strip()
+    )
+    # Add Dimensions title/abstract hits to search_papers (when a key is set).
+    dimensions_in_search: bool = field(
+        default_factory=lambda: os.getenv("DIMENSIONS_IN_SEARCH", "true").lower()
+        in ("true", "1", "yes")
+    )
+    # Largest relevance bonus search_papers gives for a high field citation
+    # ratio (added to the reranker's 0-1 score; 0 turns the prior off).
+    dimensions_rank_weight: float = field(
+        default_factory=lambda: float(os.getenv("DIMENSIONS_RANK_WEIGHT", "0.03") or 0)
+    )
+
     # ── Last-resort fallback service (DOI / ISBN → file) ─────────────
     # A read-only SQLite "Fallback Mapping DB" maps DOIs and ISBNs to file
     # MD5s; a download API at FALLBACK_URL_1 (then _2, _3 if the first is
