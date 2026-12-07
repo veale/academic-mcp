@@ -1491,21 +1491,18 @@ async def enrich_with_dimensions(hits: list[SearchHit], cap: int = 120) -> None:
             h.isbns = [i for i in dict.fromkeys(normalize_isbn(x) for x in p.isbns) if i]
 
 
-def dimensions_adjust(hit: SearchHit, weight: float) -> float:
-    """Ranking prior from Dimensions, added to the reranker's 0-1 score.
+def dimensions_adjust(hit: SearchHit, scale: float) -> float:
+    """Ranking prior from Dimensions, added to the reranker's relevance score.
 
-    * Field citation ratio, log-scaled and capped: FCR 1 (field average)
-      earns 15% of ``weight``, FCR 10 half, FCR 100 or more all of it. Works
-      under two years old have no FCR yet and get the field-average share,
-      so they are not punished for being new.
-    * A retracted work loses 0.25, the same as a Scite retraction notice.
-
-    The bonus is small next to reranker gaps (Cohere's scores spread across
-    0-1), so it reorders near-ties rather than overriding relevance.
+    ``scale`` is the largest bonus (see apply_dimensions_prior). Field
+    citation ratio, log-scaled: FCR 1 (field average) earns 15% of it, FCR 10
+    half, FCR 100 or more all of it. Works under two years old have no FCR yet
+    and get the field-average share, so they are not punished for being new.
+    A retracted work loses 0.25 (and is sorted last regardless).
     """
     if hit.retracted:
         return -0.25
-    if weight <= 0 or hit.dimensions_id is None:
+    if scale <= 0 or hit.dimensions_id is None:
         return 0.0
     fcr = hit.fcr
     if fcr is None:
@@ -1514,17 +1511,35 @@ def dimensions_adjust(hit: SearchHit, weight: float) -> float:
         except (TypeError, ValueError):
             recent = False
         fcr = 1.0 if recent else 0.0
-    return round(weight * min(1.0, math.log1p(max(0.0, fcr)) / math.log1p(100.0)), 4)
+    return round(scale * min(1.0, math.log1p(max(0.0, fcr)) / math.log1p(100.0)), 5)
+
+
+def prior_scale(results: list[SearchHit], weight: float, band_rank: int = 10) -> float:
+    """The largest prior bonus: ``weight`` × the spread of the top relevance scores.
+
+    Rerankers differ in how they spread scores: Cohere's rerank-4-pro puts the
+    top ten within ~0.03–0.06 of each other, a bi-encoder across ~0.2. A fixed
+    bonus would be a citation boost under one and noise under the other.
+    Scaling by the gap between the best and the 10th-best score keeps the
+    effect the same: with the default 0.15, a high-FCR work moves past
+    neighbours that are nearly as relevant, never past a clearly better one.
+    """
+    sims = sorted((r.semantic_similarity for r in results if r.semantic_similarity is not None),
+                  reverse=True)
+    if weight <= 0 or len(sims) < 2:
+        return 0.0
+    band = sims[0] - sims[min(band_rank, len(sims)) - 1]
+    return max(0.0, weight * band)
 
 
 def apply_dimensions_prior(results: list[SearchHit]) -> list[SearchHit]:
     """Re-sort reranked results with the Dimensions prior (tiers unchanged)."""
     from ..config import config
 
-    weight = config.dimensions_rank_weight
+    scale = prior_scale(results, config.dimensions_rank_weight)
     touched = False
     for r in results:
-        adj = dimensions_adjust(r, weight)
+        adj = dimensions_adjust(r, scale)
         r.dimensions_adjust = adj or None
         touched = touched or bool(adj)
     if not touched:

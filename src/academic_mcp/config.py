@@ -175,9 +175,10 @@ class Config:
         in ("true", "1", "yes")
     )
     # Largest relevance bonus search_papers gives for a high field citation
-    # ratio (added to the reranker's 0-1 score; 0 turns the prior off).
+    # ratio, as a fraction of the spread between the best and 10th-best
+    # reranker scores (0 turns the prior off; retracted works still sink).
     dimensions_rank_weight: float = field(
-        default_factory=lambda: float(os.getenv("DIMENSIONS_RANK_WEIGHT", "0.03") or 0)
+        default_factory=lambda: float(os.getenv("DIMENSIONS_RANK_WEIGHT", "0.15") or 0)
     )
 
     # ── Last-resort fallback service (DOI / ISBN → file) ─────────────

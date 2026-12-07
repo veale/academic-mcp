@@ -249,11 +249,15 @@ before integration:
   keyword queries that match too little with all terms are retried with any
   term. `author:Name` filters on the returned authors.
 - **Ranking prior.** After the reranker, each result's relevance score gets
-  `DIMENSIONS_RANK_WEIGHT × min(1, ln(1+FCR)/ln(101))`, at most
-  `DIMENSIONS_RANK_WEIGHT` (default 0.03). FCR 1 earns 15% of it, FCR 10 half,
-  and FCR 100 or more all of it. Works under two years old have no FCR yet and
-  are treated as field average. The bonus reorders near-ties, not clear
-  differences in relevance. Retracted works go below all others in their list.
+  a bonus of `S × min(1, ln(1+FCR)/ln(101))`: FCR 1 earns 15% of S, FCR 10
+  half, and FCR 100 or more all of it. Works under two years old have no FCR
+  yet and are treated as field average. S is `DIMENSIONS_RANK_WEIGHT` (default
+  0.15) times the spread between the best and the 10th-best relevance score.
+  Rerankers spread their scores very differently: measured live, Cohere
+  rerank-4-pro put the top ten within 0.03–0.06 of each other, so a fixed
+  bonus would have acted as a citation boost. Scaled this way, a highly cited
+  work moves past neighbours that are nearly as relevant, never past a clearly
+  better one. Retracted works go below all others in their list.
 - **Citation tools** query OpenAlex and Dimensions together and merge them.
   Rows are matched on DOI, or on title and year when a preprint meets its
   published version. Each row keeps the OpenAlex id, the higher citation count
@@ -569,7 +573,7 @@ These are only relevant when running `--transport sse`. Ignored in stdio mode.
 |---|---|---|
 | `DIMENSIONS_API_KEY` | *(empty)* | Dimensions API key. Enables `search_publication_text`, Dimensions hits and metrics in `search_papers`, merged citations, and ISBNs for chapters. |
 | `DIMENSIONS_IN_SEARCH` | `true` | Add Dimensions' title/abstract hits to `search_papers` (`source='dimensions'` works either way). |
-| `DIMENSIONS_RANK_WEIGHT` | `0.03` | Largest relevance bonus for a high field citation ratio; `0` turns the prior off (retracted works still sink). |
+| `DIMENSIONS_RANK_WEIGHT` | `0.15` | Largest relevance bonus for a high field citation ratio, as a fraction of the spread between the best and 10th-best reranker scores; `0` turns the prior off (retracted works still sink). |
 
 ### Fallback service (optional)
 

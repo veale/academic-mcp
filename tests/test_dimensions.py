@@ -215,14 +215,26 @@ def test_dimensions_adjust_scale():
     assert core_search.dimensions_adjust(_hit("a", "10.1/a", 0.5), w) == 0.0  # not looked up
 
 
+def test_prior_scale_follows_reranker_spread():
+    # Cohere-like: top ten within 0.06 → bonus at most 0.15 × 0.06.
+    tight = [_hit(str(i), f"10.1/{i}", 0.977 - i * 0.0066) for i in range(12)]
+    assert core_search.prior_scale(tight, 0.15) == pytest.approx(0.15 * 0.0594, rel=1e-3)
+    wide = [_hit(str(i), f"10.1/{i}", 0.7 - i * 0.03) for i in range(12)]
+    assert core_search.prior_scale(wide, 0.15) == pytest.approx(0.15 * 0.27, rel=1e-3)
+    assert core_search.prior_scale(tight[:1], 0.15) == 0.0
+    assert core_search.prior_scale(tight, 0.0) == 0.0
+
+
 def test_prior_reorders_near_ties_not_clear_gaps(monkeypatch):
-    monkeypatch.setattr(config, "dimensions_rank_weight", 0.03)
-    a = _hit("A", "10.1/a", 0.600, fcr=0.5, dimensions_id="p1")
-    b = _hit("B", "10.1/b", 0.590, fcr=150.0, dimensions_id="p2")
-    c = _hit("C", "10.1/c", 0.400, fcr=900.0, dimensions_id="p3")
-    d = _hit("D", "10.1/d", 0.700, dimensions_id="p4", retracted=True)
-    out = core_search.apply_dimensions_prior([d, a, b, c])
-    assert [h.title for h in out] == ["B", "A", "C", "D"]
+    monkeypatch.setattr(config, "dimensions_rank_weight", 0.15)
+    # A Cohere-like band: 0.977 … 0.913 (spread 0.064 → max bonus ≈ 0.0096).
+    filler = [_hit(f"F{i}", f"10.9/{i}", 0.93 - i * 0.003) for i in range(6)]
+    a = _hit("A", "10.1/a", 0.960, fcr=0.5, dimensions_id="p1")
+    b = _hit("B", "10.1/b", 0.955, fcr=150.0, dimensions_id="p2")   # near-tie with A: overtakes
+    top = _hit("T", "10.1/t", 0.977, fcr=0.2, dimensions_id="p0")   # clearly better: stays first
+    d = _hit("D", "10.1/d", 0.990, dimensions_id="p4", retracted=True)
+    out = core_search.apply_dimensions_prior([d, top, a, b, *filler])
+    assert [h.title for h in out][:3] == ["T", "B", "A"] and out[-1] is d
 
 
 async def test_search_papers_merges_dimensions_and_enriches(monkeypatch):
@@ -231,7 +243,7 @@ async def test_search_papers_merges_dimensions_and_enriches(monkeypatch):
 
     for k, v in {"semantic_default_on": False, "prewarm_enabled": False, "reranker_primary": "none",
                  "reranker_fallback": "none", "primo_domain": "", "primo_vid": "", "search_cache_ttl": 0,
-                 "dimensions_rank_weight": 0.03}.items():
+                 "dimensions_rank_weight": 0.15}.items():
         monkeypatch.setattr(config, k, v)
     monkeypatch.setattr(lexical_index, "available", lambda: False)
     monkeypatch.setattr(background, "prewarm_articles", lambda hits: None)
