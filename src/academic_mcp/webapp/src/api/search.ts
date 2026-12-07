@@ -35,27 +35,54 @@ export interface SearchResult {
   primo_proxy_url: string | null
   primo_oa_url: string | null
   scite: ScitePayload | null
+  isbns?: string[]
+  lexical_score?: number | null
+  openalex_id?: string | null
+  policy_citations?: number | null
+  dimensions_id?: string | null
+  fcr?: number | null
+  rcr?: number | null
+  recent_citations?: number | null
+  retracted?: boolean | null
+  dimensions_adjust?: number | null
+}
+
+export interface SearchDiagnostics {
+  domain?: string
+  law_auto_reason?: string
+  timings?: Record<string, number>
+  counts?: Record<string, number>
+  merged?: number
 }
 
 export interface SearchResponse {
   results: SearchResult[]
   query: string
+  diagnostics?: SearchDiagnostics | null
 }
 
 export interface SearchParams {
   q: string
+  semantic_query?: string
   limit?: number
   zotero_only?: boolean
+  exclude_local?: boolean
   semantic?: boolean
   include_scite?: boolean
   domain_hint?: string
+  source?: string
+  policy_counts?: boolean
   start_year?: number
   end_year?: number
 }
 
-export async function searchPapers(params: SearchParams): Promise<SearchResponse> {
+export async function searchPapers(params: SearchParams, signal?: AbortSignal): Promise<SearchResponse> {
   const qs = new URLSearchParams()
   qs.set('q', params.q)
+  if (params.semantic_query) qs.set('semantic_query', params.semantic_query)
+  if (params.exclude_local) qs.set('exclude_local', 'true')
+  if (params.source && params.source !== 'all') qs.set('source', params.source)
+  if (params.policy_counts === false) qs.set('policy_counts', 'false')
   if (params.limit !== undefined) qs.set('limit', String(params.limit))
   if (params.zotero_only) qs.set('zotero_only', 'true')
   // Always send the explicit value so the user can actually turn semantic OFF
@@ -66,7 +93,7 @@ export async function searchPapers(params: SearchParams): Promise<SearchResponse
   if (params.domain_hint) qs.set('domain_hint', params.domain_hint)
   if (params.start_year != null) qs.set('start_year', String(params.start_year))
   if (params.end_year != null) qs.set('end_year', String(params.end_year))
-  return apiFetch<SearchResponse>(`/search?${qs}`)
+  return apiFetch<SearchResponse>(`/search?${qs}`, { signal })
 }
 
 export async function searchInCitations(

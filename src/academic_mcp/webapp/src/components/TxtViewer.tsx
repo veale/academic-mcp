@@ -48,15 +48,9 @@ function buildSegments(text: string, sections: ArticleSection[]): Segment[] {
 // Map a normalised [0..1] score to a warm-yellow→deep-orange shade for
 // semantic chunks, or a cool blue for literal lexical matches.  The intensity
 // makes the body text itself act as a heatmap.
-function scoreColor(scoreNorm: number, matchType: 'semantic' | 'lexical'): string {
-  const opacity = 0.25 + 0.6 * scoreNorm
-  if (matchType === 'semantic') {
-    const r = 250
-    const g = Math.round(220 - 130 * scoreNorm)
-    const b = 60
-    return `rgba(${r}, ${g}, ${b}, ${opacity})`
-  }
-  return `rgba(96, 165, 250, ${opacity})`
+// Grey wash, darker for stronger matches; black text stays legible throughout.
+function scoreColor(scoreNorm: number): string {
+  return `rgba(0, 0, 0, ${(0.08 + 0.27 * scoreNorm).toFixed(3)})`
 }
 
 interface LocalRange {
@@ -114,8 +108,7 @@ function markText(
     nodes.push(
       <mark
         key={r.s}
-        style={{ backgroundColor: scoreColor(norm, r.matchType) }}
-        className="rounded-sm"
+        style={{ backgroundColor: scoreColor(norm) }}
       >
         {content.slice(r.s, r.e)}
       </mark>,
@@ -150,7 +143,7 @@ export function TxtViewer({ text, sections, highlights, scrollToChar }: Props) {
   }, [scrollToChar])
 
   return (
-    <div ref={containerRef} className="px-8 py-6 max-w-3xl mx-auto font-mono text-sm leading-relaxed whitespace-pre-wrap break-words">
+    <div ref={containerRef} className="text-view">
       {segments.map((seg, i) => {
         if (seg.type === 'heading') {
           const Tag = (seg.level === 1 ? 'h1' : seg.level === 2 ? 'h2' : 'h3') as
@@ -162,13 +155,6 @@ export function TxtViewer({ text, sections, highlights, scrollToChar }: Props) {
               key={i}
               id={seg.id}
               data-char={seg.charStart}
-              className={
-                seg.level === 1
-                  ? 'font-bold text-lg mt-8 mb-3'
-                  : seg.level === 2
-                    ? 'font-semibold text-base mt-6 mb-2'
-                    : 'font-medium text-sm mt-4 mb-1'
-              }
             >
               {seg.content}
             </Tag>

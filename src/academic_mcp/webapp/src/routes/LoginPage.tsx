@@ -24,35 +24,30 @@ export function LoginPage() {
       next = next.replace(/^\/webapp(?=\/|$)/, '') || '/'
       await navigate({ to: next })
     } catch {
-      setError('Invalid password')
+      setError('That key was not accepted.')
     } finally {
       setLoading(false)
     }
   }
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-gray-50">
-      <form
-        onSubmit={handleSubmit}
-        className="bg-white shadow rounded-lg p-8 w-full max-w-sm space-y-4"
-      >
-        <h1 className="text-xl font-semibold">Academic MCP</h1>
-        <input
-          type="password"
-          placeholder="API key"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          className="w-full border rounded px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-          autoFocus
-        />
-        {error && <p className="text-red-600 text-sm">{error}</p>}
-        <button
-          type="submit"
-          disabled={loading || !password}
-          className="w-full bg-blue-600 text-white rounded py-2 text-sm font-medium hover:bg-blue-700 disabled:opacity-50"
-        >
-          {loading ? 'Signing in…' : 'Sign in'}
-        </button>
+    <div className="login">
+      <h1>Academic MCP</h1>
+      <p className="motto">a reading room for the scholarly record</p>
+      <hr className="double" />
+      <form onSubmit={handleSubmit}>
+        <fieldset>
+          <legend>Sign in</legend>
+          <p>
+            <label htmlFor="pw">Server key:</label>{' '}
+            <input id="pw" type="password" size={30} value={password} onChange={(e) => setPassword(e.target.value)} autoFocus />{' '}
+            <button type="submit" className="default" disabled={loading || !password}>
+              {loading ? 'Signing in…' : 'Enter'}
+            </button>
+          </p>
+          {error && <p className="error">{error}</p>}
+          <p className="note">The key is the server's MCP_API_KEY.</p>
+        </fieldset>
       </form>
     </div>
   )

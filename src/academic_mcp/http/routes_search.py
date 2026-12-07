@@ -15,6 +15,9 @@ router = APIRouter()
 class SearchResponse(BaseModel):
     results: list[SearchHit]
     query: str
+    # Per-source timings (seconds) and hit counts (-1 = failed), the domain
+    # actually used, and why law mode switched on (when it did).
+    diagnostics: dict | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -28,12 +31,19 @@ async def search(
     zotero_only: bool = False,
     exclude_local: bool = False,
     semantic: bool | None = None,
+    semantic_query: str | None = None,
     include_scite: bool = False,
-    domain_hint: str = "general",
+    domain_hint: str = Query("auto", pattern="^(auto|law|general)$"),
+    source: str = Query("all", pattern="^(all|semantic_scholar|openalex|dimensions|zotero|semantic_zotero|primo|proquest)$"),
+    policy_counts: bool = True,
     start_year: int | None = Query(None, ge=1000),
     end_year: int | None = Query(None, ge=1000),
 ) -> SearchResponse:
-    source = "zotero" if zotero_only else "all"
+    from .. import overton
+
+    if zotero_only:
+        source = "zotero"
+    diag: dict = {}
     results = await core_search.search_papers(
         query=q,
         limit=limit,
@@ -41,11 +51,26 @@ async def search(
         domain_hint=domain_hint,
         include_scite=include_scite,
         semantic=semantic,
+        semantic_query=(semantic_query or "").strip() or None,
         start_year=start_year,
         end_year=end_year,
         exclude_local=exclude_local,
+        diagnostics=diag,
     )
-    return SearchResponse(results=results, query=q)
+    # Same shaping as the MCP tool: each list (library / elsewhere) is capped
+    # at `limit`, and the shown papers get Overton policy-citation counts.
+    local = [r for r in results if r.in_zotero][:limit]
+    external = [r for r in results if not r.in_zotero][:limit]
+    shown = external if exclude_local else local + external
+    if policy_counts and overton.available():
+        try:
+            counts = await overton.batch_counts([r.doi for r in shown if r.doi])
+            for r in shown:
+                if r.doi and counts:
+                    r.policy_citations = counts.get(overton.normalize_doi(r.doi), 0)
+        except Exception:
+            pass
+    return SearchResponse(results=shown, query=q, diagnostics=diag)
 
 
 # ---------------------------------------------------------------------------

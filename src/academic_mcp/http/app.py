@@ -139,12 +139,14 @@ def create_webapp() -> FastAPI:
     from .routes_citations import router as citations_router
     from .routes_zotero import router as zotero_router
     from .routes_saved import router as saved_router
+    from .routes_research import router as research_router
 
     app.include_router(search_router)
     app.include_router(article_router)
     app.include_router(citations_router)
     app.include_router(zotero_router)
     app.include_router(saved_router)
+    app.include_router(research_router)
 
     # Static / SPA fallback — must come last so it doesn't shadow API routes.
     from .static import mount_static

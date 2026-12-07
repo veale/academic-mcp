@@ -1,5 +1,5 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
-import { useSearch, useRouter } from '@tanstack/react-router'
+import { useState, useEffect, useCallback, useMemo, useRef, type FormEvent, type ReactNode } from 'react'
+import { Link, useNavigate, useSearch } from '@tanstack/react-router'
 import { useQuery } from '@tanstack/react-query'
 import {
   fetchArticleMeta,
@@ -7,90 +7,213 @@ import {
   fetchHighlights,
   articlePdfUrl,
   articleHtmlUrl,
+  type ArticleMeta,
   type HighlightChunk,
 } from '../api/article'
-import { PdfViewer } from '../components/PdfViewer'
+import { PdfViewer, type PageJump } from '../components/PdfViewer'
 import { HtmlDivViewer } from '../components/HtmlViewer'
 import { TxtViewer } from '../components/TxtViewer'
 import { SectionOutline } from '../components/SectionOutline'
 import { HighlightRail } from '../components/HighlightRail'
+import { NavBar, Shortcuts } from '../components/Layout'
+import { ZoteroAction } from '../components/Bits'
 import { useToast } from '../components/Toast'
 import { openPdfUrl as zoteroOpenPdf, selectUrl as zoteroSelect } from '../lib/zoteroDeeplink'
 import { resolveViewer, storeViewer, type ViewerType } from '../lib/viewerSelection'
+import { workKey, type Work } from '../lib/works'
+import type { ArticleParams } from '../router'
 
-function ViewerSwitcher({
-  available,
-  current,
-  onChange,
-}: {
-  available: { pdf: boolean; html: boolean; text: boolean }
-  current: ViewerType
-  onChange: (v: ViewerType) => void
-}) {
-  const options: Array<{ key: ViewerType; label: string; avail: boolean }> = [
-    { key: 'pdf', label: 'PDF', avail: available.pdf },
-    { key: 'html', label: 'HTML', avail: available.html },
-    { key: 'txt', label: 'Text', avail: available.text },
-  ]
+function useElapsed(running: boolean) {
+  const [t0, setT0] = useState(0)
+  const [, tick] = useState(0)
+  useEffect(() => {
+    if (!running) return
+    setT0(performance.now())
+    const id = setInterval(() => tick((n) => n + 1), 500)
+    return () => clearInterval(id)
+  }, [running])
+  return running && t0 ? (performance.now() - t0) / 1000 : 0
+}
+
+function str(v: unknown): string | undefined {
+  return typeof v === 'string' && v.trim() ? v : undefined
+}
+
+function describe(v: unknown): ReactNode {
+  if (v == null) return ''
+  if (typeof v === 'object') return <span className="mono">{JSON.stringify(v)}</span>
+  return String(v)
+}
+
+/** Where the text came from, and anything the pipeline wants the reader to know. */
+function Provenance({ meta, open }: { meta: ArticleMeta; open?: boolean }) {
+  const wv = meta.metadata?.whole_volume as Record<string, unknown> | undefined
+  const warnings = meta.content_warnings ?? []
+  const identity = meta.identity ?? null
+  const rejected = meta.rejected_sources ?? []
   return (
-    <div className="flex rounded border overflow-hidden text-xs">
-      {options.map(({ key, label, avail }) => (
-        <button
-          key={key}
-          disabled={!avail}
-          onClick={() => onChange(key)}
-          title={
-            avail
-              ? `View as ${label}`
-              : `${label} not available for this source — no ${label} was retrieved/cached for this paper.`
-          }
-          className={[
-            'px-3 py-1.5 border-r last:border-r-0 transition-colors',
-            !avail
-              ? 'text-gray-300 bg-gray-50 cursor-not-allowed'
-              : current === key
-                ? 'bg-blue-600 text-white'
-                : 'hover:bg-gray-100 text-gray-700',
-          ].join(' ')}
-        >
-          {label}
-        </button>
-      ))}
+    <details open={open || warnings.length > 0 || !!wv}>
+      <summary>
+        Provenance: {meta.source || 'unknown source'}
+        {meta.word_count > 0 && <>, {meta.word_count.toLocaleString()} words</>}
+        {meta.section_count > 0 && <>, {meta.section_count} sections</>}
+        {meta.truncated && <>, truncated</>}
+        {warnings.length > 0 && <>, {warnings.length} warning{warnings.length === 1 ? '' : 's'}</>}
+      </summary>
+      {wv && (
+        <p className="box">
+          This is the <strong>whole book</strong>: the part asked for
+          {str(wv.part_title) && <> (“{str(wv.part_title)}”{str(wv.part_pages) && <>, pages {str(wv.part_pages)}</>})</>} could not be
+          fetched on its own. Use the contents or the find box to go to it.
+        </p>
+      )}
+      {warnings.length > 0 && (
+        <ul>
+          {warnings.map((w, i) => (
+            <li key={i}>{w}</li>
+          ))}
+        </ul>
+      )}
+      <table className="grid">
+        <tbody>
+          <tr>
+            <th>Source</th>
+            <td>{meta.source || 'not recorded'}</td>
+          </tr>
+          <tr>
+            <th>Identifier</th>
+            <td>{meta.doi}</td>
+          </tr>
+          <tr>
+            <th>Sections</th>
+            <td>
+              {meta.section_count} ({meta.section_detection || 'none'})
+            </td>
+          </tr>
+          {identity &&
+            Object.entries(identity).map(([k, v]) => (
+              <tr key={k}>
+                <th>Identity: {k.replace(/_/g, ' ')}</th>
+                <td>{describe(v)}</td>
+              </tr>
+            ))}
+        </tbody>
+      </table>
+      {rejected.length > 0 && (
+        <>
+          <p>Rejected as the wrong document:</p>
+          <ul>
+            {rejected.map((r, i) => (
+              <li key={i}>{Object.entries(r).map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`).join('; ')}</li>
+            ))}
+          </ul>
+        </>
+      )}
+    </details>
+  )
+}
+
+function Failure({ meta, params }: { meta: ArticleMeta; params: ArticleParams }) {
+  const wv = meta.metadata?.whole_volume
+  const acq = meta.browser_acquisition
+  const work: Work | null = params.doi
+    ? {
+        key: workKey(params.doi, str(meta.metadata?.title) ?? params.doi, null),
+        title: str(meta.metadata?.title) ?? params.doi,
+        authors: [],
+        year: null,
+        venue: null,
+        doi: params.doi,
+        isbns: [],
+        work_type: null,
+        abstract: null,
+        in_zotero: false,
+        zotero_key: null,
+        url: null,
+        citations: null,
+        fcr: null,
+        retracted: false,
+        open_access: false,
+        found_in: [],
+        passages: [],
+        policy_citations: null,
+        scite: null,
+        reference_note: null,
+        container_title: null,
+        extra: [],
+      }
+    : null
+  return (
+    <div className="page">
+      <p className="error">{meta.error ?? 'The full text could not be fetched.'}</p>
+      {!wv && params.doi && (
+        <p>
+          The DOI was tried against every configured route. If it is a chapter whose book has a known ISBN, the whole
+          book was tried as well.
+        </p>
+      )}
+      {acq && (
+        <p className="box">
+          A browser fetch has been queued ({String(acq.state)}, job {String(acq.id)}). It can take a few minutes; reload this
+          page later.
+        </p>
+      )}
+      {meta.failure_hints.length > 0 && (
+        <>
+          <h3>What each source said</h3>
+          <pre className="box">{meta.failure_hints.join('').trim()}</pre>
+        </>
+      )}
+      {(meta.rejected_sources ?? []).length > 0 && <Provenance meta={meta} open />}
+      <p className="actions">
+        {params.doi && (
+          <a href={`https://doi.org/${params.doi}`} target="_blank" rel="noreferrer">
+            Publisher's page
+          </a>
+        )}
+        {params.url && !params.document && (
+          <Link to="/article" search={{ url: params.url, document: true }}>
+            Read the address as a plain document
+          </Link>
+        )}
+        {params.doi && (
+          <Link to="/citations" search={{ doi: params.doi }}>
+            Citations
+          </Link>
+        )}
+        {work && <ZoteroAction work={work} />}
+      </p>
     </div>
   )
 }
 
 export function ArticlePage() {
-  const { doi, zotero_key, url, q } = useSearch({ from: '/article' })
-  const identifier = doi ?? zotero_key ?? url ?? ''
+  const params = useSearch({ from: '/article' })
+  const { doi, zotero_key, url, isbn, ref, document: isDocument, q } = params
+  const identifier = doi ?? zotero_key ?? isbn ?? url ?? ref ?? ''
   const toast = useToast()
-  const router = useRouter()
+  const navigate = useNavigate()
 
-  const goBackToSearch = () => {
-    // Prefer browser back so the previous /?q=... URL (with results, scroll
-    // position, etc.) is restored exactly. Fall back to a fresh search page
-    // if the user landed here directly (no history).
-    if (window.history.length > 1) {
-      router.history.back()
-    } else {
-      void router.navigate({ to: '/' })
-    }
-  }
-
-  const { data: meta, isLoading: metaLoading, error: metaError } = useQuery({
-    queryKey: ['article-meta', doi, zotero_key, url],
-    queryFn: () => fetchArticleMeta({ doi, zotero_key, url }),
+  const metaQ = useQuery({
+    queryKey: ['article-meta', doi, zotero_key, url, isbn, ref, isDocument],
+    queryFn: () => fetchArticleMeta({ doi, zotero_key, url, isbn, ref, document: isDocument }),
     enabled: !!identifier,
+    staleTime: 30 * 60_000,
   })
+  const meta = metaQ.data
+  const elapsed = useElapsed(metaQ.isLoading)
 
   const [viewer, setViewer] = useState<ViewerType | null>(null)
   const [currentPage, setCurrentPage] = useState(0)
+  const [pageCount, setPageCount] = useState(0)
+  const [jump, setJump] = useState<PageJump | null>(null)
   const [scrollToChar, setScrollToChar] = useState<number | null>(null)
+  const [find, setFind] = useState(q ?? '')
+  const [matchIdx, setMatchIdx] = useState(0)
+  useEffect(() => setFind(q ?? ''), [q])
 
-  // Set viewer once meta is loaded
   useEffect(() => {
-    if (!meta) return
-    setViewer(resolveViewer(meta.viewers, meta.cache_key))
+    if (meta?.cache_key) setViewer(resolveViewer(meta.viewers, meta.cache_key))
   }, [meta])
 
   const handleViewerChange = useCallback(
@@ -102,7 +225,6 @@ export function ArticlePage() {
     [meta],
   )
 
-  // Text + sections (needed for txt viewer and section outline)
   const needsText = viewer === 'txt' || (meta && meta.section_count > 0)
   const { data: articleText } = useQuery({
     queryKey: ['article-text', meta?.cache_key],
@@ -110,226 +232,218 @@ export function ArticlePage() {
     enabled: !!(meta?.cache_key && needsText),
   })
 
-  // Highlights when q is present
-  const { data: highlightsData } = useQuery({
+  const hl = useQuery({
     queryKey: ['highlights', meta?.cache_key, q, zotero_key],
     queryFn: () => fetchHighlights(meta!.cache_key, q!, 20, zotero_key),
     enabled: !!(meta?.cache_key && q),
   })
+  const highlights: HighlightChunk[] = useMemo(() => hl.data?.chunks ?? [], [hl.data])
+  const pageDimensions = hl.data?.page_dimensions ?? {}
 
-  const highlights: HighlightChunk[] = highlightsData?.chunks ?? []
-  const pageDimensions = highlightsData?.page_dimensions ?? {}
+  const goToChunk = useCallback(
+    (chunk: HighlightChunk) => {
+      if (viewer === 'pdf' && chunk.page_rects.length > 0) {
+        setJump((j) => ({ page: chunk.page_rects[0].page, n: (j?.n ?? 0) + 1 }))
+      } else {
+        setScrollToChar(null)
+        requestAnimationFrame(() => setScrollToChar(chunk.char_start))
+      }
+    },
+    [viewer],
+  )
 
-  // When arriving with a query (e.g. clicking a passage card on the search
-  // page), auto-jump to the top match once it's located in the text/PDF.
+  // Arriving with a query: go to the best match once it is located.
   const didAutoJump = useRef<string | null>(null)
   useEffect(() => {
     if (!q || highlights.length === 0 || !viewer) return
-    const token = `${meta?.cache_key}|${q}`
+    const token = `${meta?.cache_key}|${q}|${viewer}`
     if (didAutoJump.current === token) return
     didAutoJump.current = token
-    const top = highlights[0]
-    if (viewer === 'pdf' && top.page_rects.length > 0) {
-      setCurrentPage(top.page_rects[0].page)
-    } else {
-      setScrollToChar(top.char_start)
-    }
-  }, [highlights, viewer, q, meta?.cache_key])
+    setMatchIdx(0)
+    goToChunk(highlights[0])
+  }, [highlights, viewer, q, meta?.cache_key, goToChunk])
 
-  // Figure out Zotero deep-link
-  const zoteroKey = (meta?.metadata?.key as string | undefined) ?? zotero_key
-  const zoteroCtx = {
-    libraryType: (meta?.metadata?.libraryType as string | undefined) ?? null,
-    groupId: (meta?.metadata?.groupID as number | undefined) ?? null,
-  }
-  function zoteroOpenPdfUrl() {
-    if (!zoteroKey) return null
-    const page = currentPage + 1 // Zotero is 1-indexed
-    return zoteroOpenPdf(zoteroKey, page, zoteroCtx)
-  }
-  function zoteroSelectUrl() {
-    if (!zoteroKey) return null
-    return zoteroSelect(zoteroKey, zoteroCtx)
+  // Matches in reading order, for previous / next.
+  const ordered = [...highlights].sort((a, b) => a.char_start - b.char_start)
+  function step(d: number) {
+    if (ordered.length === 0) return
+    const i = (matchIdx + d + ordered.length) % ordered.length
+    setMatchIdx(i)
+    goToChunk(ordered[i])
   }
 
-  function handleRailJump(chunk: HighlightChunk) {
-    if (viewer === 'pdf' && chunk.page_rects.length > 0) {
-      setCurrentPage(chunk.page_rects[0].page)
-    } else {
-      setScrollToChar(chunk.char_start)
-    }
+  function submitFind(e: FormEvent) {
+    e.preventDefault()
+    void navigate({ to: '/article', search: { ...params, q: find.trim() || undefined }, replace: true })
   }
 
   function handleSectionSelect(charStart: number, id: string) {
-    if (viewer === 'txt') {
-      setScrollToChar(charStart)
-    } else if (viewer === 'html') {
-      document.getElementById(id)?.scrollIntoView({ behavior: 'smooth' })
+    if (viewer === 'txt') setScrollToChar(charStart)
+    else if (viewer === 'html') document.getElementById(id)?.scrollIntoView({ behavior: 'smooth' })
+    else if (viewer === 'pdf' && articleText && pageCount > 0) {
+      // No page map for sections: estimate from the position in the text.
+      const page = Math.floor((charStart / Math.max(1, articleText.text.length)) * pageCount)
+      setJump((j) => ({ page, n: (j?.n ?? 0) + 1 }))
     }
   }
 
-  const sections = articleText?.sections ?? []
-  const totalChars = articleText ? articleText.text.length : 0
-
-  // Max page index across all highlights + 1
-  const totalPages = highlights.reduce((max, c) => {
-    const maxPage = c.page_rects.reduce((m, pr) => Math.max(m, pr.page), 0)
-    return Math.max(max, maxPage + 1)
-  }, 1)
-
-  if (!identifier) {
-    return (
-      <div className="max-w-3xl mx-auto px-4 py-8">
-        <p className="text-sm text-red-600">No article identifier provided.</p>
-      </div>
-    )
-  }
-
-  if (metaLoading) {
-    return (
-      <div className="max-w-3xl mx-auto px-4 py-8">
-        <p className="text-sm text-gray-400 animate-pulse">Loading article…</p>
-      </div>
-    )
-  }
-
-  if (metaError || !meta) {
-    return (
-      <div className="max-w-3xl mx-auto px-4 py-8">
-        <button onClick={goBackToSearch} className="text-sm text-blue-600 hover:underline">← Back</button>
-        <p className="text-sm text-red-600 mt-4">Failed to load article.</p>
-      </div>
-    )
-  }
-
-  const title =
-    typeof meta.metadata.title === 'string' ? meta.metadata.title : identifier
-
-  function copyHighlightsAsMarkdown() {
-    const titleStr = typeof meta?.metadata?.title === 'string' ? meta.metadata.title : identifier
-    const doiStr = doi ? `https://doi.org/${doi}` : ''
-    const lines: string[] = [`# ${titleStr}`, doiStr ? `DOI: ${doiStr}` : '', '']
-    highlights.forEach((chunk, i) => {
-      lines.push(`## Snippet ${i + 1}`)
-      lines.push(chunk.snippet.trim())
-      lines.push('')
-    })
-    const md = lines.filter((l, i) => !(l === '' && lines[i - 1] === '')).join('\n')
+  function copyPassages() {
+    const title = str(meta?.metadata?.title) ?? identifier
+    const lines = [`# ${title}`, doi ? `https://doi.org/${doi}` : '', '', ...ordered.flatMap((c, i) => [`## Passage ${i + 1}`, c.snippet.trim(), ''])]
     navigator.clipboard
-      .writeText(md)
-      .then(() => toast.show('Copied to clipboard', 'success'))
+      .writeText(lines.join('\n'))
+      .then(() => toast.show('Passages copied as Markdown', 'success'))
       .catch(() => toast.show('Copy failed', 'error'))
   }
 
-  const openPdfUrl = zoteroOpenPdfUrl()
-  const selectUrl = zoteroSelectUrl()
+  if (!identifier) {
+    return (
+      <div className="page">
+        <NavBar />
+        <p className="error">No work was named: give a DOI, Zotero key, ISBN or address.</p>
+      </div>
+    )
+  }
+
+  if (metaQ.isLoading) {
+    return (
+      <div className="page">
+        <NavBar />
+        <hr />
+        <p className="busy">
+          Fetching {identifier} ({elapsed.toFixed(0)} s). The library comes first, then open-access copies, then the subscription
+          routes; a first fetch can take a minute
+        </p>
+      </div>
+    )
+  }
+
+  if (metaQ.error || !meta) {
+    return (
+      <div className="page">
+        <NavBar />
+        <hr />
+        <p className="error">The server could not fetch {identifier}: {String(metaQ.error)}</p>
+      </div>
+    )
+  }
+
+  if (!meta.cache_key) {
+    return (
+      <>
+        <div className="page">
+          <NavBar />
+          <hr />
+          <h2>{str(meta.metadata?.title) ?? identifier}</h2>
+        </div>
+        <Failure meta={meta} params={params} />
+      </>
+    )
+  }
+
+  const md = meta.metadata ?? {}
+  const title = str(md.title) ?? identifier
+  const authors = Array.isArray(md.authors) ? (md.authors as unknown[]).map(String) : []
+  const zoteroKey = str(md.key) ?? zotero_key
+  const zctx = { libraryType: str(md.libraryType) ?? null, groupId: (md.groupID as number | undefined) ?? null }
+  const sections = articleText?.sections ?? []
+  const totalChars = articleText ? articleText.text.length : 0
+  const railPages = pageCount || highlights.reduce((m, c) => Math.max(m, ...c.page_rects.map((p) => p.page + 1)), 1)
+  const options: Array<[ViewerType, string, boolean]> = [
+    ['pdf', 'PDF', meta.viewers.pdf],
+    ['html', 'HTML', meta.viewers.html],
+    ['txt', 'Text', meta.viewers.text],
+  ]
 
   return (
-    <div className="flex flex-col h-screen overflow-hidden">
-      {/* Header bar */}
-      <header className="flex items-center gap-3 px-4 py-2 border-b bg-white shrink-0 min-w-0">
-        <button onClick={goBackToSearch} className="text-sm text-blue-600 hover:underline shrink-0">← Search</button>
-        <h1 className="text-sm font-medium truncate min-w-0 flex-1">{title}</h1>
-        <div className="flex items-center gap-2 shrink-0">
-          {q && (
-            <span className="text-xs bg-yellow-100 text-yellow-800 rounded px-2 py-0.5 max-w-[180px] truncate">
-              {highlights.length} match{highlights.length !== 1 ? 'es' : ''} for "{q}"
-            </span>
-          )}
-          {highlights.length > 0 && (
-            <button
-              onClick={copyHighlightsAsMarkdown}
-              title="Copy highlights as markdown"
-              className="text-xs border rounded px-2.5 py-1 hover:bg-gray-50 text-gray-700 shrink-0"
-            >
-              Copy snippets
-            </button>
-          )}
-          {viewer && (
-            <ViewerSwitcher
-              available={meta.viewers}
-              current={viewer}
-              onChange={handleViewerChange}
-            />
-          )}
-          {openPdfUrl && (
-            <a
-              href={openPdfUrl}
-              title="Open the attached PDF in Zotero's reader (requires Zotero to be running)."
-              className="text-xs border rounded px-2.5 py-1 hover:bg-gray-50 text-gray-700 shrink-0"
-            >
-              Open PDF in Zotero
-            </a>
-          )}
-          {selectUrl && (
-            <a
-              href={selectUrl}
-              title="Reveal this item in the Zotero app (works even when there's no PDF attachment)."
-              className="text-xs border rounded px-2.5 py-1 hover:bg-gray-50 text-gray-700 shrink-0"
-            >
-              Show in Zotero
-            </a>
-          )}
+    <div className="reader">
+      <Shortcuts />
+      <header>
+        <NavBar />
+        <h1>{title}</h1>
+        {(authors.length > 0 || md.year != null || !!str(md.publicationTitle)) && (
+          <p>
+            {authors.length > 0 && <span className="byline">{authors.slice(0, 6).join(', ')}{authors.length > 6 && ' et al.'}</span>}
+            {str(md.publicationTitle) && <>. {str(md.publicationTitle)}</>}
+            {md.year != null && <>, {String(md.year)}</>}.
+          </p>
+        )}
+        <Provenance meta={meta} />
+        <div className="toolbar">
+          <fieldset>
+            <legend>View as</legend>
+            {options.map(([key, label, ok]) => (
+              <label key={key} title={ok ? `Show the ${label}` : `No ${label} copy was retrieved`}>
+                <input type="radio" name="viewer" disabled={!ok} checked={viewer === key} onChange={() => handleViewerChange(key)} /> {label}{' '}
+              </label>
+            ))}
+          </fieldset>
+          <form onSubmit={submitFind}>
+            <label htmlFor="find">Find:</label>{' '}
+            <input id="find" type="search" size={28} value={find} onChange={(e) => setFind(e.target.value)} data-primary placeholder="words or a question" />{' '}
+            <button type="submit">Find</button>
+            {q && (
+              <>
+                {' '}
+                {hl.isFetching ? (
+                  <span className="busy">searching</span>
+                ) : (
+                  <>
+                    {highlights.length} passage{highlights.length === 1 ? '' : 's'}{' '}
+                    <button type="button" onClick={() => step(-1)} disabled={!highlights.length} title="Previous passage">
+                      &lt;
+                    </button>{' '}
+                    <button type="button" onClick={() => step(1)} disabled={!highlights.length} title="Next passage">
+                      &gt;
+                    </button>{' '}
+                    <button type="button" onClick={copyPassages} disabled={!highlights.length}>
+                      Copy
+                    </button>
+                  </>
+                )}
+              </>
+            )}
+          </form>
+          <span className="actions">
+            {doi && !doi.startsWith('isbn:') && !doi.startsWith('doc:') && (
+              <a href={`https://doi.org/${doi}`} target="_blank" rel="noreferrer">
+                doi:{doi}
+              </a>
+            )}
+            {doi && !doi.includes(':') && (
+              <Link to="/citations" search={{ doi }}>
+                Citations
+              </Link>
+            )}
+            {zoteroKey && viewer === 'pdf' && <a href={zoteroOpenPdf(zoteroKey, currentPage + 1, zctx)}>Open in Zotero at this page</a>}
+            {zoteroKey && <a href={zoteroSelect(zoteroKey, zctx)}>Show in Zotero</a>}
+          </span>
         </div>
       </header>
 
-      {/* Body: outline + viewer + rail */}
-      <div className="flex flex-1 overflow-hidden">
-        {/* Section outline */}
-        {sections.length > 0 && (
-          <SectionOutline
-            sections={sections}
-            activeChar={scrollToChar}
-            onSelect={handleSectionSelect}
-          />
-        )}
-
-        {/* Viewer */}
-        <main className="flex-1 overflow-hidden">
+      <div className="body">
+        {sections.length > 0 && <SectionOutline sections={sections} activeChar={scrollToChar} onSelect={handleSectionSelect} />}
+        <main className="viewer">
           {viewer === 'pdf' && (
             <PdfViewer
               url={articlePdfUrl(meta.cache_key)}
               highlights={highlights}
               pageDimensions={pageDimensions as Record<number, [number, number]>}
-              initialPage={currentPage}
+              jump={jump}
               onPageChange={setCurrentPage}
+              onPages={setPageCount}
             />
           )}
-
-          {viewer === 'html' && (
-            <HtmlDivViewer
-              htmlUrl={articleHtmlUrl(meta.cache_key)}
-              highlights={highlights}
-            />
-          )}
-
+          {viewer === 'html' && <HtmlDivViewer htmlUrl={articleHtmlUrl(meta.cache_key)} highlights={highlights} />}
           {viewer === 'txt' && articleText && (
-            <div className="h-full overflow-y-auto">
-              <TxtViewer
-                text={articleText.text}
-                sections={sections}
-                highlights={highlights}
-                scrollToChar={scrollToChar}
-              />
+            <div className="scroll">
+              <TxtViewer text={articleText.text} sections={sections} highlights={highlights} scrollToChar={scrollToChar} />
             </div>
           )}
-
-          {viewer === 'txt' && !articleText && (
-            <div className="flex items-center justify-center h-full">
-              <p className="text-sm text-gray-400 animate-pulse">Loading text…</p>
-            </div>
-          )}
+          {viewer === 'txt' && !articleText && <p className="busy note text-view">Loading the text</p>}
         </main>
-
-        {/* Highlight heatmap rail */}
         {highlights.length > 0 && viewer && (
-          <HighlightRail
-            chunks={highlights}
-            totalChars={totalChars}
-            totalPages={totalPages}
-            viewerType={viewer}
-            onJump={handleRailJump}
-          />
+          <HighlightRail chunks={highlights} totalChars={totalChars} totalPages={railPages} viewerType={viewer} onJump={goToChunk} />
         )}
       </div>
     </div>

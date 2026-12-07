@@ -17,6 +17,11 @@ export interface ArticleMeta {
   viewers: ArticleViewers
   error: string | null
   failure_hints: string[]
+  browser_acquisition?: { id: string; state: string; [k: string]: unknown } | null
+  identity?: Record<string, unknown> | null
+  content_warnings?: string[]
+  rejected_sources?: Array<Record<string, unknown>>
+  truncated?: boolean
 }
 
 export interface ArticleSection {
@@ -69,6 +74,10 @@ export interface ArticleIdentifier {
   doi?: string
   zotero_key?: string
   url?: string
+  isbn?: string
+  ref?: string
+  document?: boolean
+  use_proxy?: boolean
 }
 
 export async function fetchArticleMeta(id: ArticleIdentifier): Promise<ArticleMeta> {
@@ -78,6 +87,10 @@ export async function fetchArticleMeta(id: ArticleIdentifier): Promise<ArticleMe
   if (id.doi) qs.set('doi', id.doi)
   if (id.zotero_key) qs.set('zotero_key', id.zotero_key)
   if (id.url) qs.set('url', id.url)
+  if (id.isbn) qs.set('isbn', id.isbn)
+  if (id.ref) qs.set('ref', id.ref)
+  if (id.document) qs.set('document', 'true')
+  if (id.use_proxy) qs.set('use_proxy', 'true')
   return apiFetch<ArticleMeta>(`/article?${qs}`)
 }
 

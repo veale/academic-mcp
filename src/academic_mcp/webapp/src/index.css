@@ -1,36 +1,256 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+/*
+ * Academic MCP — house style.
+ *
+ * One typeface (Times New Roman), black on white, one text size for body,
+ * secondary matter, tables and controls alike. Hierarchy comes from headings,
+ * rules, italics, bold, indentation and position, never from small grey type.
+ * No rounded corners, shadows, gradients or animation.
+ */
 
-mark.search-highlight {
-  background-color: rgb(253 224 71 / 0.45); /* yellow-300/45 */
-  color: inherit;
-  mix-blend-mode: multiply;
+:root {
+  --ink: #000;
+  --paper: #fff;
+  --face: #d4d0c8;        /* button face: the classic control grey */
+  --hilite: #fff;         /* bevel light edge */
+  --shadow: #808080;      /* bevel dark edge */
+  font-size: 17px;
 }
 
-/* Dual-thumb year slider: the <input> is pointer-events-none so the two
-   overlaid tracks don't block each other; only the thumbs stay interactive. */
-.year-thumb::-webkit-slider-thumb {
-  pointer-events: auto;
-  appearance: none;
-  -webkit-appearance: none;
-  height: 16px;
-  width: 16px;
-  border-radius: 9999px;
-  background: #2563eb; /* blue-600 */
-  border: 2px solid white;
-  box-shadow: 0 0 0 1px rgb(0 0 0 / 0.15);
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: 'Times New Roman', Times, serif;
+  font-size: 1rem;
+  line-height: 1.35;
+}
+
+body { padding: 0; }
+
+/* Every element inherits the same size. */
+small, sub, sup, input, select, textarea, button, table, code, pre, kbd, samp, tt {
+  font-size: 1rem;
+}
+
+h1, h2, h3, h4 { font-weight: bold; margin: 0.9em 0 0.35em; line-height: 1.15; }
+h1 { font-size: 2rem; }
+h2 { font-size: 1.45rem; }
+h3 { font-size: 1.15rem; }
+h4 { font-size: 1rem; }
+
+p { margin: 0.45em 0; }
+
+a, a:visited { color: var(--ink); text-decoration: underline; }
+a:hover { background: var(--ink); color: var(--paper); text-decoration: none; }
+a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible,
+textarea:focus-visible, summary:focus-visible {
+  outline: 1px dotted var(--ink);
+  outline-offset: 2px;
+}
+
+hr { border: 0; border-top: 1px solid var(--ink); margin: 0.9em 0; }
+hr.double { border-top: 3px double var(--ink); }
+
+code, pre, kbd, samp, tt, .mono { font-family: 'Courier New', Courier, monospace; }
+kbd { border: 1px solid var(--ink); padding: 0 0.25em; }
+pre { white-space: pre-wrap; word-break: break-word; margin: 0.4em 0; }
+
+blockquote { margin: 0.4em 0 0.4em 2em; font-style: italic; }
+
+/* Matched words in result lists are set in bold, as search engines once did. */
+mark { background: none; color: inherit; font-weight: bold; }
+.html-view mark { background: var(--ink) !important; color: var(--paper) !important; font-weight: normal; }
+.text-view mark { color: var(--ink); font-weight: normal; }
+
+dl { margin: 0.4em 0; }
+dt { font-weight: bold; }
+dd { margin: 0 0 0.3em 2em; }
+
+/* ── Controls ─────────────────────────────────────────────────────────── */
+
+input[type='text'], input[type='search'], input[type='password'],
+input[type='number'], select, textarea {
+  font-family: inherit;
+  color: var(--ink);
+  background: var(--paper);
+  border: 2px inset var(--face);
+  padding: 2px 4px;
+  border-radius: 0;
+}
+input[type='number'] { width: 5.5em; }
+textarea { width: 100%; resize: vertical; }
+
+button, .button {
+  font-family: inherit;
+  color: var(--ink);
+  background: var(--face);
+  border: 2px outset var(--face);
+  border-radius: 0;
+  padding: 1px 10px;
   cursor: pointer;
+  text-decoration: none;
+  display: inline-block;
+  line-height: 1.3;
 }
-.year-thumb::-moz-range-thumb {
-  pointer-events: auto;
-  height: 16px;
-  width: 16px;
-  border-radius: 9999px;
-  background: #2563eb;
-  border: 2px solid white;
-  cursor: pointer;
+.button:visited { color: var(--ink); }
+button:active:not(:disabled), .button:active { border-style: inset; }
+.button:hover { background: var(--face); color: var(--ink); }
+button:disabled { color: var(--shadow); cursor: default; }
+button.default { outline: 1px solid var(--ink); outline-offset: 0; }
+
+fieldset {
+  border: 2px groove var(--face);
+  margin: 0.6em 0;
+  padding: 0.35em 0.8em 0.6em;
 }
-.year-thumb::-moz-range-track {
-  background: transparent;
+legend { padding: 0 0.3em; font-weight: bold; }
+
+label { white-space: nowrap; }
+label.block { display: block; white-space: normal; }
+
+details > summary { cursor: pointer; }
+details > summary::marker { content: '[+] '; }
+details[open] > summary::marker { content: '[−] '; }
+
+/* ── Tables ───────────────────────────────────────────────────────────── */
+
+table.grid { border-collapse: collapse; margin: 0.4em 0; }
+table.grid th, table.grid td {
+  border: 1px solid var(--ink);
+  padding: 2px 8px;
+  text-align: left;
+  vertical-align: top;
 }
+table.grid th { font-weight: bold; }
+table.grid td.num, table.grid th.num { text-align: right; font-variant-numeric: tabular-nums; }
+table.form td { padding: 2px 8px 2px 0; vertical-align: baseline; }
+table.form td:first-child { text-align: right; white-space: nowrap; }
+
+/* ── Page frame ───────────────────────────────────────────────────────── */
+
+.page { max-width: 62em; margin: 0 auto; padding: 0.4em 1.2em 2em; }
+.page.wide { max-width: none; }
+
+.masthead { display: flex; align-items: baseline; gap: 1em; flex-wrap: wrap; }
+.masthead h1 { margin: 0.35em 0 0; }
+.masthead h1 a { text-decoration: none; }
+.masthead .motto { font-style: italic; }
+
+nav.bar { margin: 0.3em 0 0; }
+nav.bar a, nav.bar strong { white-space: nowrap; }
+nav.bar .sep { padding: 0 0.35em; }
+
+footer.colophon { margin-top: 2.5em; }
+footer.colophon address { font-style: italic; }
+
+/* ── Bits ─────────────────────────────────────────────────────────────── */
+
+.tag { white-space: nowrap; }
+.tag.inverse { background: var(--ink); color: var(--paper); padding: 0 0.25em; }
+.tag + .tag { margin-left: 0.3em; }
+
+.linkbutton {
+  background: none; border: 0; padding: 0; margin: 0;
+  font: inherit; color: var(--ink); text-decoration: underline; cursor: pointer;
+}
+.linkbutton:hover:not(:disabled) { background: var(--ink); color: var(--paper); text-decoration: none; }
+.linkbutton:disabled { text-decoration: none; cursor: default; }
+
+.actions { margin: 0.15em 0; }
+.actions > * + *::before { content: ' · '; text-decoration: none; display: inline-block; padding: 0 0.15em; }
+.actions > a + a::before, .actions > * + *::before { background: none; color: var(--ink); }
+
+.byline { font-style: italic; }
+.note { font-style: italic; }
+.error { font-weight: bold; }
+.error::before { content: '× '; }
+.busy::after { content: ' …'; }
+.right { text-align: right; }
+.nowrap { white-space: nowrap; }
+.clip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Bibliographic lists */
+ol.works { padding-left: 2.4em; margin: 0.3em 0; }
+ol.works > li { margin: 0 0 0.95em; }
+ol.works > li .title { font-weight: bold; }
+ol.works > li > .row { display: block; }
+ol.works .pick { margin-left: -4.1em; width: 1.6em; float: left; }
+
+.abstract { margin: 0.25em 0 0.15em; text-align: justify; }
+
+.box { border: 1px solid var(--ink); padding: 0.4em 0.8em; margin: 0.6em 0; }
+.box.double { border: 3px double var(--ink); }
+
+/* ASCII-ish bars in diagnostics tables */
+.asciibar { font-family: 'Courier New', Courier, monospace; white-space: pre; }
+
+/* Year histogram */
+.histogram { border: 1px solid var(--ink); padding: 4px 6px 0; margin: 0.4em 0; }
+.histogram .cols { display: flex; align-items: flex-end; gap: 1px; height: 64px; }
+.histogram .col { flex: 1 1 0; min-width: 2px; background: var(--ink); cursor: pointer; border: 0; padding: 0; }
+.histogram .col.out { background: repeating-linear-gradient(45deg, var(--ink) 0 1px, var(--paper) 1px 3px); }
+.histogram .col:hover { background: var(--shadow); }
+.histogram .axis { display: flex; justify-content: space-between; border-top: 1px solid var(--ink); }
+
+/* Pager */
+.pager { margin: 0.6em 0; }
+.pager > * + * { margin-left: 0.6em; }
+
+/* Toasts become a status line pinned to the bottom, like a browser's. */
+.statusline {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 50;
+  background: var(--face); border-top: 2px outset var(--face);
+  padding: 1px 8px;
+}
+.statusline .msg + .msg::before { content: ' | '; }
+
+/* ── Reader ───────────────────────────────────────────────────────────── */
+
+.reader { display: flex; flex-direction: column; height: 100vh; }
+.reader > header { padding: 0.2em 1em 0.3em; border-bottom: 1px solid var(--ink); }
+.reader > header h1 { font-size: 1.3rem; margin: 0.25em 0; }
+.reader .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35em 1.2em; }
+.reader .toolbar fieldset { margin: 0; padding: 0 0.5em 0.15em; }
+.reader .body { flex: 1 1 auto; display: flex; overflow: hidden; }
+.reader .viewer { flex: 1 1 auto; overflow: hidden; position: relative; }
+.reader .scroll { height: 100%; overflow-y: auto; }
+
+.outline { width: 15em; flex: 0 0 auto; overflow-y: auto; border-right: 1px solid var(--ink); padding: 0.3em 0.6em; }
+.outline ol { list-style: none; padding: 0; margin: 0; }
+.outline li { margin: 0.1em 0; }
+.outline li.l2 { padding-left: 1em; }
+.outline li.l3 { padding-left: 2em; font-style: italic; }
+.outline .active { background: var(--ink); color: var(--paper); text-decoration: none; }
+
+.rail { width: 14px; flex: 0 0 auto; position: relative; border-left: 1px solid var(--ink); }
+.rail button {
+  position: absolute; left: 2px; right: 2px; padding: 0; border: 0; background: var(--ink); cursor: pointer;
+}
+
+.text-view { max-width: 44em; margin: 0 auto; padding: 1em 2em 4em; white-space: pre-wrap; word-break: break-word; text-align: justify; }
+.text-view h1 { font-size: 1.45rem; }
+.text-view h2 { font-size: 1.2rem; }
+.text-view h3 { font-size: 1rem; }
+.html-view { max-width: 44em; margin: 0 auto; padding: 1em 2em 4em; }
+.html-view img { max-width: 100%; }
+.html-view * { font-family: 'Times New Roman', Times, serif !important; font-size: 1rem; color: var(--ink) !important; }
+.html-view h1 { font-size: 1.45rem; } .html-view h2 { font-size: 1.2rem; }
+
+.pdf-toolbar { padding: 2px 6px; border-bottom: 1px solid var(--ink); background: var(--face); display: flex; gap: 0.6em; align-items: center; flex-wrap: wrap; }
+.pdf-toolbar input[type='number'] { width: 4.2em; }
+.pdf-frame { height: calc(100% - 2em); }
+.rpv-core__viewer, .rpv-core__inner-pages { background: #fff !important; }
+.rpv-core__inner-page { box-shadow: none !important; border: 1px solid var(--ink); }
+
+/* Login */
+.login { max-width: 30em; margin: 12vh auto 0; padding: 0 1em; }
+
+@media (max-width: 720px) {
+  :root { font-size: 16px; }
+  .outline { display: none; }
+  ol.works .pick { margin-left: -3.6em; }
+}
+
+input[type="checkbox"], input[type="radio"] { accent-color: var(--ink); }

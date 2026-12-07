@@ -42,15 +42,11 @@ export function HtmlDivViewer({ htmlUrl, highlights = [] }: HtmlDivProps) {
   }, [highlights, ready])
 
   return (
-    <div className="h-full overflow-y-auto">
-      {!ready && (
-        <div className="flex items-center justify-center h-full">
-          <p className="text-sm text-gray-400 animate-pulse">Loading…</p>
-        </div>
-      )}
+    <div className="scroll">
+      {!ready && <p className="busy note html-view">Loading</p>}
       <div
         ref={containerRef}
-        className="prose max-w-none px-8 py-6 font-serif text-base leading-relaxed"
+        className="html-view"
         style={ready ? undefined : { display: 'none' }}
       />
     </div>

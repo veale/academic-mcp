@@ -41,6 +41,12 @@ class ArticleMetaResponse(BaseModel):
     error: str | None = None
     failure_hints: list[str] = []
     browser_acquisition: dict | None = None
+    # Provenance: identity check, warnings (e.g. whole_volume), sources
+    # rejected for being the wrong document.
+    identity: dict | None = None
+    content_warnings: list[str] = []
+    rejected_sources: list[dict] = []
+    truncated: bool = False
 
 
 class ArticleTextResponse(BaseModel):
@@ -76,15 +82,35 @@ async def get_article(
     doi: str | None = None,
     zotero_key: str | None = None,
     url: str | None = None,
+    isbn: str | None = None,
+    ref: str | None = None,
+    document: bool = False,
+    use_proxy: bool = False,
 ) -> ArticleMetaResponse:
-    if not doi and not zotero_key and not url:
-        raise HTTPException(status_code=422, detail="Provide doi, zotero_key, or url")
+    """Fetch (or load from cache) a work. A failure is a 200 with ``error``
+    and ``failure_hints`` (what each source returned, how to hand it off),
+    so the reader can show them; only a missing identifier is a 4xx.
 
-    identifier = ArticleId(doi=doi, zotero_key=zotero_key, url=url)
-    fa = await core_fetch.fetch_article(identifier, mode="sections")
+    ``document=true`` with a ``url`` reads any PDF/Office/HTML document
+    (fetch_document) rather than treating the URL as a scholarly work.
+    """
+    if not (doi or zotero_key or url or isbn or ref):
+        raise HTTPException(status_code=422, detail="Provide doi, zotero_key, url, isbn or ref")
 
-    if fa.error and not fa.text and not fa.cache_key:
-        raise HTTPException(status_code=404, detail=fa.error)
+    if document and url:
+        return await _get_document(url, use_proxy)
+
+    identifier = ArticleId(doi=doi, zotero_key=zotero_key, url=url, isbn=isbn, ref=ref)
+    fa = await core_fetch.fetch_article(identifier, mode="sections", use_proxy=use_proxy)
+
+    if fa.error and not fa.text and not fa.cache_key and not fa.word_count:
+        return ArticleMetaResponse(
+            doi=fa.doi or doi or isbn or url or ref or "", cache_key="", source=fa.source or "",
+            word_count=0, section_count=0, section_detection="none", metadata=dict(fa.metadata or {}),
+            viewers=ArticleViewers(), error=fa.error, failure_hints=fa.failure_hints,
+            browser_acquisition=fa.browser_acquisition, identity=fa.identity,
+            content_warnings=fa.content_warnings, rejected_sources=fa.rejected_sources,
+        )
 
     cache_key = fa.cache_key or tc._cache_key(fa.doi or doi or "")
 
@@ -128,6 +154,40 @@ async def get_article(
         error=fa.error,
         failure_hints=fa.failure_hints,
         browser_acquisition=fa.browser_acquisition,
+        identity=fa.identity,
+        content_warnings=fa.content_warnings,
+        rejected_sources=fa.rejected_sources,
+        truncated=fa.truncated,
+    )
+
+
+async def _get_document(url: str, use_proxy: bool) -> ArticleMetaResponse:
+    """Any document at a URL (PDF, Word, PowerPoint, Excel, HTML) → reader."""
+    from ..core import documents as core_documents
+
+    res = await core_documents.fetch_document(url, mode="sections", use_proxy=use_proxy)
+    cached = res.cached
+    if res.error or cached is None:
+        return ArticleMetaResponse(
+            doi=url, cache_key="", source="", word_count=0, section_count=0,
+            section_detection="none", metadata={}, viewers=ArticleViewers(),
+            error=res.error or "Could not read the document.",
+            failure_hints=[f"  - {a}\n" for a in res.attempts[-12:]],
+        )
+    key = core_documents.cache_key_for(url)
+    cache_key = tc._cache_key(key)
+    art = tc.load_by_cache_key(cache_key)
+    return ArticleMetaResponse(
+        doi=key, cache_key=cache_key, source=getattr(cached, "source", "") or "document",
+        word_count=getattr(cached, "word_count", 0) or 0,
+        section_count=len(getattr(cached, "sections", None) or []),
+        section_detection=getattr(cached, "section_detection", "") or "",
+        metadata={**(getattr(cached, "metadata", None) or {}), "title": (getattr(cached, "metadata", None) or {}).get("title") or url},
+        viewers=ArticleViewers(
+            pdf=bool(art and art.pdf_path and Path(art.pdf_path).exists()),
+            html=bool(art and art.html_path and Path(art.html_path).exists()),
+            text=True,
+        ),
     )
 
 
