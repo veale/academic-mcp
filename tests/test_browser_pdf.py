@@ -21,7 +21,7 @@ PDF = b"%PDF-1.4 test"
 
 def _res(payload=None, error: str = ""):
     text = error or json.dumps(payload or {})
-    return SimpleNamespace(isError=bool(error), content=[SimpleNamespace(text=text)], structuredContent=None)
+    return SimpleNamespace(is_error=bool(error), content=[SimpleNamespace(text=text)], structured_content=None)
 
 
 class FakeSession:
@@ -138,4 +138,4 @@ async def test_busy_browser_is_retried(monkeypatch):
             return results.pop(0)
 
     out = await scrapling_client.call_tool(S(), "browser_fetch_once", {})
-    assert not out.isError and not results
+    assert not out.is_error and not results

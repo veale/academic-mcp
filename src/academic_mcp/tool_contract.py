@@ -12,7 +12,7 @@ from pathlib import Path
 
 def contract():
     from .server import TOOLS
-    return {"tools": [tool.model_dump(mode="json", exclude_none=True) for tool in TOOLS]}
+    return {"tools": [tool.model_dump(mode="json", by_alias=True, exclude_none=True) for tool in TOOLS]}
 
 
 def serialized():

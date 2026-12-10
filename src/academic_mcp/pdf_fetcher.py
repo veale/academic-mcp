@@ -205,6 +205,9 @@ def _pdf_matches_expected_paper(
 
 async def fetch_direct(url: str) -> Path | None:
     """Simple HTTP GET — works for direct OA PDF links."""
+    from .core.fetch_jobs import report_stage
+
+    report_stage("Downloading publisher PDF")
     try:
         async with httpx.AsyncClient(
             timeout=60.0, follow_redirects=True,
@@ -323,7 +326,7 @@ _PAGE_PDF_LINK = """() => {
 
 def _evaluate_payload(result) -> dict:
     from .scrapling_client import result_text
-    structured = getattr(result, "structuredContent", None)
+    structured = getattr(result, "structured_content", None)
     data = structured if isinstance(structured, dict) else None
     if data is None:
         try:
@@ -340,7 +343,10 @@ async def fetch_pdf_in_browser(url: str, use_proxy: bool = True) -> Path | None:
     if not config.use_stealth_browser or not (config.scrapling_mcp_url or "").strip():
         return None
     from .scrapling_client import call_tool, describe_error, result_text, scrapling_session
+    from .core.fetch_jobs import report_stage
     import uuid
+
+    report_stage("Retrieving PDF through the publisher browser")
 
     session_id = f"pdf-{uuid.uuid4().hex[:10]}"
     open_args: dict = {"session_type": "stealthy", "session_id": session_id, "solve_cloudflare": True}
@@ -348,11 +354,13 @@ async def fetch_pdf_in_browser(url: str, use_proxy: bool = True) -> Path | None:
         open_args["proxy"] = config.gost_proxy_url
     try:
         async with scrapling_session(read_timeout=180) as session:
-            opened = await call_tool(session, "open_session", open_args)
-            if opened.isError:
-                logger.warning("Browser PDF fetch: could not open a session: %s", result_text(opened)[:200])
-                return None
+            close_session = True
             try:
+                opened = await call_tool(session, "open_session", open_args)
+                if opened.is_error:
+                    close_session = False
+                    logger.warning("Browser PDF fetch: could not open a session: %s", result_text(opened)[:200])
+                    return None
                 async def load_and_read(target: str, lean: bool) -> dict | None:
                     # Lean loads (no images, fonts, media) cut ScienceDirect
                     # from ~95 s to ~35 s, but Cloudflare's challenge on T&F
@@ -361,14 +369,14 @@ async def fetch_pdf_in_browser(url: str, use_proxy: bool = True) -> Path | None:
                         "url": target, "session_id": session_id, "solve_cloudflare": True,
                         "timeout": 45000, "disable_resources": lean,
                     })
-                    if page.isError:
+                    if page.is_error:
                         logger.info("Browser PDF fetch: %s failed: %s", target[:160], result_text(page)[:200])
                         return None
                     got = await call_tool(session, "browser_evaluate", {
                         "session_id": session_id, "expression": _IN_PAGE_FETCH,
                         "arg": {"max": _IN_PAGE_MAX_BYTES},
                     })
-                    if got.isError:
+                    if got.is_error:
                         logger.info("Browser PDF fetch: in-page fetch failed for %s: %s",
                                     target[:160], result_text(got)[:200])
                         return {}
@@ -385,7 +393,7 @@ async def fetch_pdf_in_browser(url: str, use_proxy: bool = True) -> Path | None:
                 if not data.get("pdf") and not challenged:
                     link = await call_tool(session, "browser_evaluate", {
                         "session_id": session_id, "expression": _PAGE_PDF_LINK})
-                    target = "" if link.isError else (_evaluate_payload(link).get("next") or "")
+                    target = "" if link.is_error else (_evaluate_payload(link).get("next") or "")
                     if target and target != url:
                         logger.info("Browser PDF fetch: following the page's PDF link %s", target[:160])
                         data = await load_and_read(target, lean=True) or data
@@ -406,10 +414,12 @@ async def fetch_pdf_in_browser(url: str, use_proxy: bool = True) -> Path | None:
                 _note_attempt(url, "browser", reason)
                 return None
             finally:
-                try:
-                    await session.call_tool("close_session", {"session_id": session_id})
-                except Exception:
-                    pass
+                if close_session:
+                    try:
+                        async with asyncio.timeout(10):
+                            await session.call_tool("close_session", {"session_id": session_id})
+                    except Exception:
+                        logger.debug("Could not close the publisher browser session", exc_info=True)
     except Exception as exc:
         logger.warning("Browser PDF fetch failed for %s: %s", url[:160], describe_error(exc))
     return None
@@ -478,6 +488,9 @@ async def fetch_with_scrapling(
     if not config.use_stealth_browser:
         return None, None, None
 
+    from .core.fetch_jobs import report_stage
+
+    report_stage("Loading the publisher page in a browser")
     mcp_url = (config.scrapling_mcp_url or "").strip()
     if mcp_url:
         return await _scrapling_via_mcp(url, mcp_url, use_proxy=use_proxy)
@@ -543,7 +556,7 @@ async def _scrapling_via_mcp(
 
             # Return HTML to the caller — they decide whether to extract
             # article text or follow a PDF download link.
-            structured = getattr(result, "structuredContent", None)
+            structured = getattr(result, "structured_content", None)
             raw_text = json.dumps(structured) if structured else _text_from_result(result)
             if not raw_text:
                 logger.debug("Scrapling MCP returned no content for %s", url)
@@ -581,7 +594,7 @@ async def _mcp_call(session, tool_name: str, arguments: dict):
     try:
         from .scrapling_client import call_tool
         result = await call_tool(session, tool_name, arguments)
-        if result.isError:
+        if result.is_error:
             err = "".join(
                 getattr(c, "text", "") for c in result.content
             )

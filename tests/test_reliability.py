@@ -211,17 +211,17 @@ async def test_range_request_cannot_silently_use_a_different_text_revision(monke
 
 
 async def test_mcp_transport_advertises_and_executes_new_inputs(monkeypatch):
-    from mcp.shared.memory import create_connected_server_and_client_session
+    from mcp import Client
     from academic_mcp.core.types import FetchedArticle
 
     mocked = AsyncMock(return_value=FetchedArticle(doi="isbn:9780198818748", text="Text", mode="full"))
     monkeypatch.setattr(fetch, "fetch_article", mocked)
-    async with create_connected_server_and_client_session(server.server) as client:
+    async with Client(server.server, mode="legacy") as client:
         tools = {t.name: t for t in (await client.list_tools()).tools}
-        assert {"isbn", "ref", "expected_content_hash"} <= tools["fetch_fulltext"].inputSchema["properties"].keys()
-        assert "defer" in tools["browser_acquisition"].inputSchema["properties"]["action"]["enum"]
+        assert {"isbn", "ref", "expected_content_hash"} <= tools["fetch_fulltext"].input_schema["properties"].keys()
+        assert "defer" in tools["browser_acquisition"].input_schema["properties"]["action"]["enum"]
         result = await client.call_tool("fetch_fulltext", {"isbn": "9780198818748", "mode": "full"})
-        assert not result.isError
+        assert not result.is_error
     assert mocked.call_args.args[0].isbn == "9780198818748"
 
 

@@ -675,6 +675,7 @@ async def fetch_document(
     policy_document_id: str | None = None,
 ) -> DocumentResult:
     from .fetch import _apply_mode_filter
+    from .fetch_jobs import finish_write, report_stage
 
     url = (url or "").strip()
     if not re.match(r"^https?://", url, re.IGNORECASE):
@@ -686,12 +687,14 @@ async def fetch_document(
     if cached is not None:
         out.from_cache = True
     else:
+        report_stage("Downloading the document")
         download = await acquire(url, use_proxy=use_proxy)
         out.attempts = download.attempts
         if not download.kind:
             out.error = f"Could not retrieve a readable document from {url}."
             return out
         try:
+            report_stage("Converting the document to text")
             converted = await convert(download)
         except Exception as exc:
             out.error = f"Retrieved {url} but could not convert it: {exc}"
@@ -715,7 +718,8 @@ async def fetch_document(
     out.article = _apply_mode_filter(cached, mode, section, range_start, range_end)
     if save:
         try:
-            out.zotero = await save_to_zotero(cached)
+            report_stage("Saving the retrieved document to Zotero")
+            out.zotero = await finish_write(save_to_zotero(cached))
         except Exception as exc:
             logger.warning("Saving %s to Zotero failed: %s", url, exc)
             out.zotero = f"Zotero: not saved — {exc}"

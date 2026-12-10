@@ -392,7 +392,7 @@ async def _scrapling_session_fetch(session, session_id: str, url: str) -> str | 
             "url": url,
             "extraction_type": "html",
         })
-        if result.isError:
+        if result.is_error:
             return None
         parts = [
             item.text for item in result.content
@@ -497,7 +497,7 @@ async def fetch_ssrn_with_cookies(url: str) -> str | None:
                 open_args["proxy"] = config.gost_proxy_url
 
             open_result = await session.call_tool("open_session", open_args)
-            if open_result.isError:
+            if open_result.is_error:
                 logger.debug("SSRN cookie session: open_session failed")
                 return None
             session_data = _parse_json_result(open_result)

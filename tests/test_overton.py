@@ -298,9 +298,9 @@ async def test_search_policy_errors_cleanly(monkeypatch):
     monkeypatch.setattr(overton, "search_documents",
                         AsyncMock(side_effect=overton.OvertonError("Overton rate limit reached")))
     out = await server._handle_search_policy({"query": "x"})
-    assert out.isError and "rate limit" in out.content[0].text
+    assert out.is_error and "rate limit" in out.content[0].text
     out = await server._handle_search_policy({})
-    assert out.isError
+    assert out.is_error
 
 
 async def test_tool_hidden_without_key(monkeypatch):

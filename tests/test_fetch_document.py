@@ -177,7 +177,7 @@ async def test_failure_reports_attempts(monkeypatch):
     from academic_mcp.server import _handle_fetch_document
 
     out = await _handle_fetch_document({"url": url})
-    assert out.isError
+    assert out.is_error
     assert "HTTP 403" in out.content[0].text
 
 

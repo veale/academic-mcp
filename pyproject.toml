@@ -8,9 +8,9 @@ version = "0.1.0"
 description = "MCP server for academic paper search, PDF fetching, and text extraction"
 requires-python = ">=3.12"
 dependencies = [
-    # 2.x removed the decorator API used by this server. Keep fresh pip
-    # installs on the tested 1.x protocol SDK until the migration is done.
-    "mcp[cli]>=1.27.0,<2",
+    "mcp[cli]>=2.3.0,<3",
+    "jsonschema>=4.20.0",
+    "httpx2>=2",  # HTTP client used by the MCP SDK's Scrapling transport
     "httpx[http2,socks]>=0.27.0",  # http2 lets pooled clients multiplex
     "pymupdf>=1.24.0",       # PDF text extraction (fitz)
     "python-dotenv>=1.0.0",

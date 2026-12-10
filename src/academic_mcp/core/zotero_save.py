@@ -118,7 +118,7 @@ async def _save_one(entry: dict) -> SavedItem:
     )
 
 
-async def save_items(items: list[dict]) -> SaveResult:
+async def save_items(items: list[dict], *, task=None) -> SaveResult:
     """Save *items* to the Zotero library.
 
     Each entry may carry ``doi``, ``title``, ``authors``, ``year``, ``venue``,
@@ -143,9 +143,13 @@ async def save_items(items: list[dict]) -> SaveResult:
         )
 
     sem = asyncio.Semaphore(_WRITE_CONCURRENCY)
+    finished = 0
 
     async def _guarded(entry: dict) -> SavedItem:
+        nonlocal finished
         async with sem:
+            if task and task.cancelled():
+                return SavedItem(doi=entry.get("doi"), title=entry.get("title"), status="skipped", reason="Cancelled")
             try:
                 return await _save_one(entry)
             except Exception as e:
@@ -156,6 +160,10 @@ async def save_items(items: list[dict]) -> SaveResult:
                     status="failed",
                     reason=str(e),
                 )
+            finally:
+                finished += 1
+                if task:
+                    await task.report(f"Processed {finished}/{len(items)} Zotero items")
 
     saved_items = await asyncio.gather(*(_guarded(e) for e in items))
 

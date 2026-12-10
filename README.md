@@ -515,6 +515,14 @@ uv sync --extra semantic
 
 Scite support uses existing core dependencies; no extra install is required.
 
+### Background MCP Tasks
+
+Academic advertises the Tasks extension over stdio and Streamable HTTP using MCP `2026-07-28`. A supporting client can start a slow full-text or document fetch, continue searching or following citations, and receive the result when retrieval finishes. Quick calls return inline. Clients using the legacy handshake keep their existing tool responses and status commands.
+
+For `browser_acquisition(action="request")`, the task follows the existing desktop browser queue until it can return the acquisition status and result. If the browser needs a login or review, the task shows that in its progress. Complete the action and resume on the acquisition desktop. Once the result reports `content_ready`, use `fetch_fulltext` to read it.
+
+Keep `PDF_CACHE_DIR/mcp_tasks.sqlite` on persistent storage. Completed results survive reconnections and restarts. On restart, Academic marks tasks whose worker stopped as failed. For Streamable HTTP, keep a single host or route task requests to the owning instance using the `Mcp-Name` header.
+
 ## Configuration
 
 Copy `.env.example` to `.env` and configure:

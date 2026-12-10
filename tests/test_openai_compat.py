@@ -20,13 +20,13 @@ async def test_compat_search_returns_structured_citable_results(monkeypatch):
     monkeypatch.setattr(server, "_collect_search_results", fake_collect)
     result = await server._handle_compat_search({"query": "test"})
 
-    assert result.structuredContent["results"][0] == {
+    assert result.structured_content["results"][0] == {
         "id": "doi:10.1234/abc",
         "title": "A paper",
         "url": "https://doi.org/10.1234/abc",
     }
-    assert len(result.structuredContent["results"]) == 2
-    assert json.loads(result.content[0].text) == result.structuredContent
+    assert len(result.structured_content["results"]) == 2
+    assert json.loads(result.content[0].text) == result.structured_content
 
 
 @pytest.mark.asyncio
@@ -36,4 +36,4 @@ async def test_compat_search_empty_query_does_not_search(monkeypatch):
 
     monkeypatch.setattr(server, "_collect_search_results", should_not_run)
     result = await server._handle_compat_search({"query": "  "})
-    assert result.structuredContent == {"results": []}
+    assert result.structured_content == {"results": []}

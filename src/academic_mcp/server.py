@@ -9,9 +9,15 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import jsonschema
 
 from mcp.server import Server
-from mcp.types import CallToolResult, Tool, TextContent
+from mcp.shared.exceptions import MCPError
+from mcp.types import CallToolRequestParams, CallToolResult, ListToolsResult, PaginatedRequestParams, TextContent, Tool
+from mcp_types.methods import serialize_server_result
+
+from . import mcp_tasks
+from .core import fetch_jobs
 
 try:
     from . import apis, content_extractor, core_api, dimensions, feedback, overton, pdf_fetcher, pdf_extractor, scite, text_cache, web_search, zotero, zotero_import, zotero_sqlite
@@ -23,6 +29,12 @@ except ImportError:
     from academic_mcp.reranker import rerank_results
 
 logger = logging.getLogger(__name__)
+
+TASK_TOOLS = {
+    "batch_search", "batch_sections", "fetch_fulltext", "fetch_document", "find_pdf_urls",
+    "browser_acquisition", "get_citation_tree", "discover_related", "search_and_read",
+    "zotero_save_items", "refresh_zotero_index", "semantic_index_rebuild",
+}
 
 INSTRUCTIONS = (
     "Academic literature search, full-text retrieval and citation tooling over Crossref, "
@@ -47,7 +59,7 @@ INSTRUCTIONS = (
     "scholarly article with a DOI, prefer fetch_fulltext."
 )
 
-server = Server("academic-research", instructions=INSTRUCTIONS)
+server = Server("academic-research", instructions=INSTRUCTIONS, lifespan=mcp_tasks.lifespan)
 
 _semantic_empty_hint_shown: bool = False
 
@@ -693,7 +705,7 @@ TOOLS = [
             "publisher's article page via the stealth browser — HTML articles often have "
             "better section structure. The HTML result replaces the cache only if it has "
             ">1500 words and at least 3 parsed sections."
-            "\n\nSlow retrieval may return a pending response. Acquisition continues through all configured sources; repeat the identical call to collect the result. The response wait never cancels retrieval."
+            "\n\nOn clients without MCP Tasks, slow retrieval may return a pending response. Acquisition continues through all configured sources; repeat the identical call to collect the result. The response wait never cancels retrieval."
         ),
         inputSchema={
             "type": "object",
@@ -843,7 +855,7 @@ TOOLS = [
             "'document' item with the URL (and the PDF attached, for PDFs), skipping URLs "
             "already in the library. For scholarly articles with a DOI use fetch_fulltext, "
             "which verifies the text is the right paper."
-            "\n\nSlow downloads may return a pending response while acquisition continues. Repeat the identical call to collect the document; pending does not mean inaccessible."
+            "\n\nOn clients without MCP Tasks, slow downloads may return a pending response while acquisition continues. Repeat the identical call to collect the document; pending does not mean inaccessible."
         ),
         inputSchema={
             "type": "object",
@@ -1225,7 +1237,7 @@ TOOLS = [
         name="browser_acquisition",
         description=("Request or monitor full-text acquisition through the user's persistent iMac browser. "
                      "Uses institutional access and Zotero publisher translators, prefers HTML, and queues "
-                     "PDFs for the configured Zotero library without duplicate parents. Returns immediately. "
+                     "PDFs for the configured Zotero library without duplicate parents. On clients without MCP Tasks, request returns the queue entry immediately. "
                      "When needs_login/needs_review, tell the user to visit the iMac; resume only after they "
                      "finish. content_ready means fetch_fulltext can read it; Zotero saving is separate. "
                      "Actions: request (doi/url), status (optional id), resume/defer/cancel (id). "
@@ -1337,8 +1349,8 @@ TOOLS = [
             "Sync or rebuild the semantic index.\n\n"
             "**Normal use (resume/incremental sync):** call with no arguments. "
             "This continues from where the last sync left off and never deletes existing vectors. "
-            "Returns immediately — the sync runs in the background. "
-            "Use semantic_index_status to monitor progress.\n\n"
+            "On clients without MCP Tasks, the sync starts in the background. "
+            "Use semantic_index_status to monitor that sync.\n\n"
             "**Force full rebuild (DESTRUCTIVE):** wipes the entire ChromaDB collection and "
             "re-embeds all ~500k chunks from scratch. This takes several days on typical hardware. "
             "ONLY do this if the embedding model has changed or the index is corrupt. "
@@ -1434,7 +1446,7 @@ TOOLS = [
         description=(
             "Get section listings (with keywords) for multiple papers in one call. "
             "Slow fetches return per-DOI pending status after about 20 seconds and continue "
-            "in the background. Repeat the same call to collect them without restarting downloads. "
+            "in the background. On clients without MCP Tasks, repeat a pending call to collect the results without restarting downloads. "
             "Uncached papers are automatically fetched in parallel — so this is also "
             "the fastest way to fetch and survey a batch of papers from search results.\n\n"
             "Returns a combined overview showing the structure, headings, and topic "
@@ -1817,7 +1829,6 @@ TOOLS = [
 ]
 
 
-@server.list_tools()
 async def list_tools() -> list[Tool]:
     # search_policy needs a personal Overton key; hide it rather than offer a
     # tool that can only fail.
@@ -1836,11 +1847,70 @@ async def list_tools() -> list[Tool]:
     return [t for t in TOOLS if t.name not in hidden]
 
 
+for tool in TOOLS:
+    if tool.name in TASK_TOOLS:
+        tool.description += " May run as a background MCP task on clients that support it; results arrive when complete."
+
+
+async def _list_tools_rpc(ctx, params):
+    return ListToolsResult(tools=await list_tools())
+
+
+async def _call_tool_rpc(ctx, params):
+    name = params.name
+    arguments = params.arguments or {}
+    tool = next((tool for tool in await list_tools() if tool.name == name), None)
+    if tool:
+        try:
+            jsonschema.validate(arguments, tool.input_schema)
+        except jsonschema.ValidationError as exc:
+            return _error_result(f"Input validation error: {exc.message}")
+
+    async def run_tool():
+        result = await call_tool(name, arguments)
+        if isinstance(result, CallToolResult):
+            return result
+        if tool and tool.output_schema is not None:
+            return _error_result("Output validation error: outputSchema defined but no structured output returned")
+        return CallToolResult(content=list(result))
+
+    eligible = name in TASK_TOOLS or name == "fetch_pdf"
+    if name == "browser_acquisition":
+        eligible = arguments.get("action") in ("request", "handoff")
+    if not eligible or not mcp_tasks.supports_tasks(ctx):
+        return await run_tool()
+
+    server_info = server.server_info_stamp
+
+    async def task_work():
+        result = (await run_tool()).model_dump(by_alias=True, mode="json", exclude_none=True)
+        result = serialize_server_result("tools/call", mcp_tasks.PROTOCOL, result)
+        result.setdefault("_meta", {}).setdefault("io.modelcontextprotocol/serverInfo", server_info)
+        return result
+
+    group = "research"
+    if name == "semantic_index_rebuild":
+        group = "index"
+    elif name == "browser_acquisition" and arguments["action"] == "request":
+        group = "browser"
+    elif name in {"fetch_fulltext", "fetch_pdf", "fetch_document", "batch_sections", "search_and_read"}:
+        group = "retrieval"
+    interruptible = name not in ("zotero_save_items", "semantic_index_rebuild", "refresh_zotero_index")
+    return await ctx.lifespan_context.submit(
+        mcp_tasks.owner(ctx), name, fetch_jobs.request_key(name, arguments).split(":", 1)[1],
+        task_work, group=group, interruptible=interruptible,
+    )
+
+
+server.add_request_handler("tools/list", PaginatedRequestParams, _list_tools_rpc)
+server.add_request_handler("tools/call", CallToolRequestParams, _call_tool_rpc)
+mcp_tasks.register(server)
+
+
 # ---------------------------------------------------------------------------
 # Tool handlers
 # ---------------------------------------------------------------------------
 
-@server.call_tool()
 async def call_tool(name: str, arguments: dict[str, Any]) -> Any:
     try:
         if name == "search":
@@ -1884,7 +1954,10 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> Any:
             from . import browser_acquisition
             action = arguments.get("action", "status")
             if action == "request":
-                result = await browser_acquisition.request_acquisition(arguments.get("doi"), arguments.get("url"))
+                if ctx := mcp_tasks.current_task.get():
+                    result = await _wait_for_browser_acquisition(ctx, arguments)
+                else:
+                    result = await browser_acquisition.request_acquisition(arguments.get("doi"), arguments.get("url"))
             elif action == "status":
                 result = await browser_acquisition.status(arguments.get("id"))
             elif action == "handoff":
@@ -1965,6 +2038,32 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> Any:
 
 def _json_result(value: dict[str, Any]) -> list[TextContent]:
     return [TextContent(type="text", text=json.dumps(value, ensure_ascii=False))]
+
+
+async def _wait_for_browser_acquisition(ctx, arguments):
+    from . import browser_acquisition
+
+    try:
+        result = await browser_acquisition.request_acquisition(
+            arguments.get("doi"), arguments.get("url"), mcp_task=ctx.task_id,
+        )
+        if not result.get("id"):
+            return result
+        job_id = result["id"]
+        while result and result["state"] in {"queued", "claimed", "needs_login", "needs_review", "deferred"}:
+            phase = result["state"].replace("_", " ")
+            detail = result.get("message")
+            if result["state"] in {"needs_login", "needs_review"}:
+                detail = (detail + ". " if detail else "") + "Complete the action on the acquisition desktop and resume there."
+            await ctx.report(f"Desktop browser — {phase}" + (f": {detail}" if detail else ""))
+            await asyncio.sleep(3)
+            result = await browser_acquisition.status(job_id)
+        if result is None:
+            raise ValueError(f"Desktop browser acquisition {job_id} is unavailable")
+        return result
+    except asyncio.CancelledError:
+        await browser_acquisition.cancel_task_acquisition(ctx.task_id)
+        raise
 
 
 def _error_result(message: str) -> CallToolResult:
@@ -2275,6 +2374,9 @@ async def _handle_semantic_index_rebuild(args: dict) -> list[TextContent]:
     global _semantic_empty_hint_shown
     _semantic_empty_hint_shown = False
 
+    if ctx := mcp_tasks.current_task.get():
+        return await _run_semantic_index_task(ctx, get_semantic_index, force_rebuild, provider, model)
+
     if _core_bg._semantic_sync_task and not _core_bg._semantic_sync_task.done():
         if force_rebuild:
             _core_bg._semantic_sync_task.cancel()
@@ -2312,6 +2414,49 @@ async def _handle_semantic_index_rebuild(args: dict) -> list[TextContent]:
             "Use semantic_index_status to monitor progress."
         )
     return [TextContent(type="text", text=msg)]
+
+
+async def _run_semantic_index_task(ctx, get_index, force_rebuild, provider, model):
+    existing = _core_bg._semantic_sync_task
+    if existing and not existing.done() and not force_rebuild:
+        return [TextContent(type="text", text="A semantic index sync is already running.")]
+
+    index = get_index()
+
+    async def sync():
+        while existing and not existing.done() and not ctx.cancelled():
+            await asyncio.wait({existing}, timeout=1)
+        if ctx.cancelled():
+            return {}
+        return await index.sync(
+            force_rebuild=force_rebuild, provider=provider, model=model, cancelled=ctx.cancelled,
+        )
+
+    job = asyncio.create_task(sync())
+    _core_bg._semantic_sync_task = job
+    try:
+        await ctx.report("Preparing Zotero items for semantic indexing")
+        while not job.done():
+            await asyncio.wait({job}, timeout=5)
+            if not job.done():
+                state = index._load_status()
+                if state.get("in_progress"):
+                    phase = state.get("phase", "indexing").replace("_", " ")
+                    if phase == "indexing":
+                        phase += f" {state.get('items_indexed', 0)}/{state.get('items_to_index', 0)} items"
+                    await ctx.report(f"Semantic index — {phase}")
+        if job.cancelled():
+            ctx.stop.set()
+            raise MCPError(code=-32603, message="A newer request interrupted the semantic index rebuild")
+        state = job.result()
+    finally:
+        if not job.done():
+            ctx.stop.set()
+            await asyncio.wait({job})
+    return [TextContent(type="text", text=(
+        f"Semantic index {'rebuild' if force_rebuild else 'sync'} finished. "
+        f"Indexed {state.get('items_indexed', 0)} items; {state.get('count', 0)} chunks in the index."
+    ))]
 
 
 async def _collect_search_results(
@@ -3145,6 +3290,7 @@ async def _handle_get_citation_tree(args: dict) -> list[TextContent]:
     except ImportError:
         from academic_mcp.core import citations as core_citations
 
+    await mcp_tasks.report_progress("Looking up citing works and references")
     tree = await core_citations.get_citation_tree(
         doi,
         keywords=keywords,
@@ -3566,7 +3712,8 @@ async def _handle_fetch_pdf(args: dict) -> list[TextContent]:
     arguments = {k: v for k, v in args.items() if not k.startswith("_")}
     key = fetch_jobs.request_key("mcp-article", arguments)
     done, result = await fetch_jobs.wait_for_result(
-        key, lambda: _fetch_pdf_response(arguments), args.get("_wait_seconds"))
+        key, lambda: _fetch_pdf_response(arguments), args.get("_wait_seconds"),
+    )
     if done:
         return result
     progress = fetch_jobs.status(key)
@@ -3758,7 +3905,8 @@ async def _heinonline_save_note(article, save: bool) -> str:
     if cached is None:
         cached = text_cache.get_cached(article.doi)
     try:
-        return await zotero_save.save_heinonline_article(cached)
+        fetch_jobs.report_stage("Saving the retrieved article to Zotero")
+        return await fetch_jobs.finish_write(zotero_save.save_heinonline_article(cached))
     except Exception as exc:
         logger.warning("Saving HeinOnline article to Zotero failed: %s", exc)
         return f"Zotero: not saved — {exc}"
@@ -3785,7 +3933,8 @@ async def _proquest_save_note(article, save: bool, stored: dict, cached) -> str:
     if cached is None:
         cached = text_cache.get_cached(article.doi)
     try:
-        return await zotero_save.save_proquest_document(cached)
+        fetch_jobs.report_stage("Saving the retrieved article to Zotero")
+        return await fetch_jobs.finish_write(zotero_save.save_proquest_document(cached))
     except Exception as exc:
         logger.warning("Saving ProQuest document to Zotero failed: %s", exc)
         return f"Zotero: not saved — {exc}"
@@ -3796,7 +3945,8 @@ async def _handle_fetch_document(args: dict) -> list[TextContent] | CallToolResu
     arguments = {k: v for k, v in args.items() if not k.startswith("_")}
     key = fetch_jobs.request_key("mcp-document", arguments)
     done, result = await fetch_jobs.wait_for_result(
-        key, lambda: _fetch_document_response(arguments), args.get("_wait_seconds"))
+        key, lambda: _fetch_document_response(arguments), args.get("_wait_seconds"),
+    )
     if done:
         return result
     return [TextContent(type="text", text=(
@@ -4321,6 +4471,7 @@ async def _handle_search_and_read(args: dict) -> list[TextContent]:
     except ImportError:
         from academic_mcp.core import search as core_search
 
+    await mcp_tasks.report_progress("Searching for papers to read")
     try:
         results = await core_search.search_papers(
             query=query,
@@ -4345,6 +4496,7 @@ async def _handle_search_and_read(args: dict) -> list[TextContent]:
         )]
 
     paper = results[result_index]
+    await mcp_tasks.report_progress("Paper selected; retrieving full text")
     doi = paper.doi
     title = paper.title or "Untitled"
     sources = ", ".join(paper.found_in) or "?"
@@ -4394,6 +4546,7 @@ async def _handle_find_pdf_urls(args: dict) -> list[TextContent]:
     except ImportError:
         from academic_mcp.core import paper as core_paper
 
+    await mcp_tasks.report_progress("Checking open-access sources for PDF links")
     result = await core_paper.find_pdf_urls(doi)
 
     text = f"PDF URL candidates for DOI: {doi}\n\n"
@@ -4559,6 +4712,7 @@ async def _handle_batch_sections(args: dict) -> list[TextContent]:
     # Each entry (DOI, Zotero key, citekey, URL, SSRN/arXiv id or title) maps
     # to the key its text is cached under and the fetch_fulltext arguments.
     from .core import refs as core_refs
+    await mcp_tasks.report_progress(f"Resolving {len(entries)} paper references")
     targets = await asyncio.gather(*(core_refs.cache_target(e) for e in entries), return_exceptions=True)
     dois: list[str] = []
     labels: dict[str, str] = {}
@@ -4617,10 +4771,27 @@ async def _handle_batch_sections(args: dict) -> list[TextContent]:
         return {"doi": resolved, "response": response}
 
     jobs = {}
-    for doi in uncached:
-        jobs[doi] = fetch_jobs.get_or_start(doi + f"|proxy={use_proxy}", lambda doi=doi: fetch_one(doi), acquire_slot=False)
-    if jobs:
-        await asyncio.wait(set(jobs.values()), timeout=max(0, min(25, float(os.getenv("BATCH_FETCH_WAIT_SECONDS", "20")))))
+    if mcp_tasks.current_task.get() and uncached:
+        completed = 0
+        await mcp_tasks.report_progress(f"Resolved {len(dois)} papers; retrieving {len(uncached)} uncached papers")
+
+        async def tracked_fetch(doi):
+            nonlocal completed
+            try:
+                return await fetch_one(doi)
+            except Exception as exc:
+                return exc
+            finally:
+                completed += 1
+                await mcp_tasks.report_progress(f"Finished {completed}/{len(uncached)} uncached paper fetches")
+
+        async with asyncio.TaskGroup() as group:
+            jobs = {doi: group.create_task(tracked_fetch(doi)) for doi in uncached}
+    else:
+        for doi in uncached:
+            jobs[doi] = fetch_jobs.get_or_start(doi + f"|proxy={use_proxy}", lambda doi=doi: fetch_one(doi), acquire_slot=False)
+        if jobs:
+            await asyncio.wait(set(jobs.values()), timeout=max(0, min(25, float(os.getenv("BATCH_FETCH_WAIT_SECONDS", "20")))))
     for doi in uncached:
         outcome = jobs[doi].result() if jobs[doi].done() and not jobs[doi].cancelled() else None
         resolved = outcome.get("doi", doi) if isinstance(outcome, dict) else doi
@@ -4756,6 +4927,26 @@ async def _handle_batch_sections(args: dict) -> list[TextContent]:
     return [TextContent(type="text", text="\n".join(lines))]
 
 
+def _batch_matches(article, term, cancelled=None):
+    text = article.text.lower()
+    count = text.count(term)
+    section_counts = {}
+    if count and article.sections:
+        pos = 0
+        matches_seen = 0
+        while (pos := text.find(term, pos)) != -1:
+            if cancelled and matches_seen % 4096 == 0 and cancelled():
+                break
+            for section in article.sections:
+                if section.get("start", 0) <= pos < section.get("end", len(text)):
+                    title = section.get("title", "Unknown")
+                    section_counts[title] = section_counts.get(title, 0) + 1
+                    break
+            pos += 1
+            matches_seen += 1
+    return {"count": count, "sections": section_counts}
+
+
 async def _handle_batch_search(args: dict) -> list[TextContent]:
     """Search for terms across multiple cached papers."""
     dois = args.get("dois", [])
@@ -4795,44 +4986,19 @@ async def _handle_batch_search(args: dict) -> list[TextContent]:
     # For each term, count matches per paper
     term_results: dict[str, dict[str, dict]] = {}
 
-    for term in terms:
+    task = mcp_tasks.current_task.get()
+    for term_number, term in enumerate(terms, start=1):
+        if task:
+            await task.report(f"Searching {len(cached)} cached papers for term {term_number}/{len(terms)}")
         term_results[term] = {}
         term_lower = term.lower()
 
         for doi, article in cached.items():
-            text = article.text.lower()
-            count = text.count(term_lower)
-
-            if count == 0:
-                term_results[term][doi] = {"count": 0, "sections": {}}
-                continue
-
-            # Find which sections the matches concentrate in
-            sections = article.sections or []
-            section_counts: dict[str, int] = {}
-
-            # Simple approach: find match positions and map to sections
-            pos = 0
-            while True:
-                pos = text.find(term_lower, pos)
-                if pos == -1:
-                    break
-
-                # Find which section this position falls into
-                for sec in sections:
-                    sec_start = sec.get("start", 0)
-                    sec_end = sec.get("end", len(text))
-                    if sec_start <= pos < sec_end:
-                        sec_title = sec.get("title", "Unknown")
-                        section_counts[sec_title] = section_counts.get(sec_title, 0) + 1
-                        break
-
-                pos += 1
-
-            term_results[term][doi] = {
-                "count": count,
-                "sections": section_counts,
-            }
+            if task:
+                matches = await asyncio.to_thread(_batch_matches, article, term_lower, task.cancelled)
+            else:
+                matches = _batch_matches(article, term_lower)
+            term_results[term][doi] = matches
 
     # Format results for each term
     for term in terms:
@@ -5046,6 +5212,7 @@ async def _handle_refresh_zotero_index(args: dict) -> list[TextContent]:
     mirror_text = ""
     if zotero_api_mirror.enabled():
         try:
+            await mcp_tasks.report_progress("Refreshing the Zotero Web API mirror")
             summary = await zotero_api_mirror.sync(reconcile=bool(args.get("force_rebuild", False)) or None)
             changed = {p: c for p, c in summary.get("libraries", {}).items()
                        if any(v for k, v in c.items() if k != "reconciled")}
@@ -5058,6 +5225,9 @@ async def _handle_refresh_zotero_index(args: dict) -> list[TextContent]:
         except Exception as e:
             mirror_text = f"Zotero library copy (Web API): FAILED — {e}\n"
 
+    if (task := mcp_tasks.current_task.get()) and task.cancelled():
+        return []
+    await mcp_tasks.report_progress("Rebuilding the Zotero DOI index")
     result = await core_libraries.refresh_zotero_index()
     status = result.connections
 
@@ -5071,6 +5241,9 @@ async def _handle_refresh_zotero_index(args: dict) -> list[TextContent]:
     except ImportError:
         from academic_mcp import lexical_index
     try:
+        if task and task.cancelled():
+            return []
+        await mcp_tasks.report_progress("Refreshing the lexical index")
         lex = await lexical_index.sync(force_rebuild=bool(args.get("force_rebuild", False)))
         text += (
             f"Lexical (FTS5) index: {lex['count']} items "
@@ -5196,6 +5369,7 @@ async def _handle_discover_related(args: dict) -> list[TextContent]:
     if not seed_dois:
         return [TextContent(type="text", text="discover_related needs at least one seed DOI.")]
 
+    await mcp_tasks.report_progress(f"Walking the citation graph for {len(seed_dois)} seed papers")
     result = await discover.discover_related(
         seed_dois=seed_dois,
         limit=max(1, min(int(args.get("limit", 25)), 50)),
@@ -5277,7 +5451,7 @@ async def _handle_zotero_save_items(args: dict) -> list[TextContent]:
         from academic_mcp.core import zotero_save
 
     items = args.get("items") or []
-    result = await zotero_save.save_items(items)
+    result = await zotero_save.save_items(items, task=mcp_tasks.current_task.get())
 
     if result.error:
         return [TextContent(type="text", text=f"zotero_save_items: {result.error}")]

@@ -57,6 +57,13 @@ async def db():
     columns = {r[1] for r in await (await conn.execute("PRAGMA table_info(jobs)")).fetchall()}
     if "target_library" not in columns:
         await conn.execute("ALTER TABLE jobs ADD COLUMN target_library TEXT NOT NULL DEFAULT ''")
+    if "mcp_task" not in columns:
+        # Concurrent first requests may both observe the old schema.
+        try:
+            await conn.execute("ALTER TABLE jobs ADD COLUMN mcp_task TEXT")
+        except aiosqlite.OperationalError as exc:
+            if "duplicate column name" not in str(exc):
+                raise
     await conn.execute("CREATE INDEX IF NOT EXISTS jobs_identity ON jobs(identity)")
     await conn.execute("CREATE TABLE IF NOT EXISTS workers (id TEXT PRIMARY KEY, seen REAL NOT NULL)")
     await conn.commit()
@@ -68,13 +75,14 @@ def public(row):
         return None
     item = dict(row)
     item.pop("lease", None)
+    item.pop("mcp_task", None)
     item["result"] = json.loads(item["result"])
     item["age_seconds"] = max(0, int(time.time() - item["created"]))
     item["last_update_age_seconds"] = max(0, int(time.time() - item["updated"]))
     return item
 
 
-async def request_acquisition(doi=None, url=None):
+async def request_acquisition(doi=None, url=None, *, mcp_task=None):
     if not enabled():
         return {"enabled": False, "message": "Desktop browser worker is not configured"}
     from .zotero import _normalize_doi, zot_config
@@ -100,11 +108,26 @@ async def request_acquisition(doi=None, url=None):
                 raise ValueError("Desktop acquisition queue is full (100 pending requests)")
             job_id = secrets.token_hex(12)
             now = time.time()
-            await conn.execute("INSERT INTO jobs(id,identity,doi,url,state,created,updated,target_library) VALUES(?,?,?,?,?,?,?,?)",
-                               (job_id, identity, doi or None, url, "queued", now, now, zot_config.library_prefix))
+            await conn.execute("INSERT INTO jobs(id,identity,doi,url,state,created,updated,target_library,mcp_task) VALUES(?,?,?,?,?,?,?,?,?)",
+                               (job_id, identity, doi or None, url, "queued", now, now, zot_config.library_prefix, mcp_task))
             row = await (await conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,))).fetchone()
+        elif row["mcp_task"] and row["mcp_task"] != mcp_task:
+            await conn.execute("UPDATE jobs SET mcp_task=NULL WHERE id=?", (row["id"],))
         await conn.commit()
         return public(row)
+    finally:
+        await conn.close()
+
+
+async def cancel_task_acquisition(task_id):
+    conn = await db()
+    try:
+        await conn.execute(
+            """UPDATE jobs SET state='cancelled', lease=NULL, updated=? WHERE mcp_task=?
+               AND state IN ('queued','claimed','needs_login','needs_review','deferred')""",
+            (time.time(), task_id),
+        )
+        await conn.commit()
     finally:
         await conn.close()
 
@@ -196,7 +219,11 @@ async def claim(worker):
             row = await (await conn.execute("SELECT * FROM jobs WHERE id=?", (row["id"],))).fetchone()
         await conn.commit()
         # Only the authenticated worker receives the lease capability.
-        return dict(row) if row else None
+        if row:
+            job = dict(row)
+            job.pop("mcp_task", None)
+            return job
+        return None
     finally:
         await conn.close()
 

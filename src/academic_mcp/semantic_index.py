@@ -328,6 +328,7 @@ class SemanticIndex:
         include_fulltext: bool = False,  # no-op; kept for backward compat
         provider: str | None = None,
         model: str | None = None,
+        cancelled=None,
     ) -> dict[str, Any]:
         if include_fulltext:
             warnings.warn(
@@ -369,7 +370,7 @@ class SemanticIndex:
         def _sync_blocking():
             with self._writer_lock, (self.cache_dir / "writer.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                return self._sync_items(items, embedder, force_rebuild=force_rebuild)
+                return self._sync_items(items, embedder, force_rebuild=force_rebuild, cancelled=cancelled)
 
         return await asyncio.to_thread(_sync_blocking)
 
@@ -415,6 +416,7 @@ class SemanticIndex:
         force_rebuild=False,
         remove_stale=True,
         publish_status=True,
+        cancelled=None,
     ):
         col = self._get_chroma_collection()
         ledger = IndexState(self.cache_dir / "index-state.sqlite")
@@ -430,12 +432,12 @@ class SemanticIndex:
         docs_buf = []
         metas_buf = []
 
-        def status(done, error=None):
+        def status(done, error=None, stopped=False):
             if not publish_status:
                 return
             now = datetime.now(timezone.utc).isoformat()
             snapshot = {
-                "last_sync": now if done else previous.get("last_sync"),
+                "last_sync": now if done and not stopped else previous.get("last_sync"),
                 "updated_at": now,
                 "started_at": started_at,
                 "count": col.count(),
@@ -450,7 +452,7 @@ class SemanticIndex:
                 "pending": max(0, total_items_to_index - items_indexed),
                 "deleted": deleted,
                 "in_progress": not done,
-                "phase": "complete" if done else "indexing",
+                "phase": "cancelled" if stopped else ("complete" if done else "indexing"),
             }
             if error:
                 snapshot["last_error"] = error
@@ -513,6 +515,8 @@ class SemanticIndex:
             )
 
         try:
+            if cancelled and cancelled():
+                return self._load_status()
             # Status includes scanning time, rather than looking idle for the
             # several minutes required to adopt a large pre-existing index.
             if publish_status:
@@ -541,6 +545,9 @@ class SemanticIndex:
                     )
 
             ledger.bootstrap(col, progress)
+            if cancelled and cancelled():
+                status(True, stopped=True)
+                return self._load_status()
             if force_rebuild:
                 for key in ledger.keys():
                     ids = list(ledger.chunks(key))
@@ -571,6 +578,11 @@ class SemanticIndex:
             total_items_to_index = len(work)
             status(False)
             for item, signature in work:
+                if cancelled and cancelled():
+                    # The existing ledger marks partially staged items incomplete.
+                    # A later incremental sync will revisit them.
+                    status(True, stopped=True)
+                    return self._load_status()
                 key = item["item_key"]
                 chunks = chunk_item(item)
                 old = ledger.chunks(key)

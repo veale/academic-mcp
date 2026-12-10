@@ -9,11 +9,20 @@ import os
 import time
 import hashlib
 import json
+from contextvars import ContextVar
+
+from ..mcp_tasks import current_task
 
 _jobs = {}
 _progress = {}
 _REPORT_SECONDS = 300
 _semaphore = None
+_stage = ContextVar("fetch_job_stage", default=None)
+
+
+def report_stage(message):
+    if state := _stage.get():
+        state["stage"] = message
 
 
 def request_key(kind, arguments):
@@ -31,15 +40,46 @@ def status(key):
             "elapsed_seconds": round(now - state["queued"], 1), "message": describe(key)}
 
 
+async def finish_write(work):
+    """Let an in-flight Zotero write finish before releasing a cancelled fetch."""
+    state = _stage.get()
+    if not state or state["legacy"]:
+        return await work
+    job = asyncio.create_task(work)
+    try:
+        return await asyncio.shield(job)
+    except asyncio.CancelledError:
+        await asyncio.gather(job, return_exceptions=True)
+        raise
+
+
 async def wait_for_result(key, factory, wait_seconds=None):
-    """Return (finished, outcome), keeping the job alive after a response timeout."""
-    job = get_or_start(key, factory)
-    budget = float(os.getenv("FETCH_RESPONSE_WAIT_SECONDS", "25")) if wait_seconds is None else float(wait_seconds)
-    if budget <= 0:
-        # Explicit zero means the caller wants a comprehensive blocking wait.
-        await asyncio.shield(job)
+    """Join the coalesced job using the caller's response policy."""
+    key = key.lower().strip()
+    if ctx := current_task.get():
+        job = get_or_start(key, factory, managed=True)
+        state = _progress[key]
+        state["waiters"] += 1
+        try:
+            while not job.done():
+                await asyncio.wait({job}, timeout=2)
+                if not job.done() and ctx.tool != "batch_sections":
+                    await ctx.report(describe(key, include_stage=True))
+        finally:
+            state["waiters"] -= 1
+            if not job.done() and not state["legacy"] and not state["waiters"]:
+                _jobs.pop(key, None)
+                _progress.pop(key, None)
+                job.cancel()
+                await asyncio.gather(job, return_exceptions=True)
     else:
-        await asyncio.wait({job}, timeout=budget)
+        job = get_or_start(key, factory)
+        budget = float(os.getenv("FETCH_RESPONSE_WAIT_SECONDS", "25")) if wait_seconds is None else float(wait_seconds)
+        if budget <= 0:
+            # Explicit zero means the caller wants a comprehensive blocking wait.
+            await asyncio.shield(job)
+        else:
+            await asyncio.wait({job}, timeout=budget)
     if not job.done():
         return False, None
     result = job.result()
@@ -53,7 +93,7 @@ async def wait_for_result(key, factory, wait_seconds=None):
     return True, result
 
 
-def describe(doi):
+def describe(doi, *, include_stage=False):
     """Human-readable state of a running job: queued or running, and for how long."""
     state = _progress.get(doi.lower().strip())
     if not state:
@@ -62,31 +102,39 @@ def describe(doi):
     if state.get("started") is None:
         return f"queued behind other fetches for {now - state['queued']:.0f}s"
     elapsed = now - state["started"]
+    if include_stage and (stage := state.get("stage")):
+        return f"{stage} ({elapsed:.0f}s)"
     return f"running for {elapsed:.0f}s; retrieval continues until its sources finish"
 
 
-def get_or_start(doi, factory, *, acquire_slot=True):
+def get_or_start(doi, factory, *, acquire_slot=True, managed=False):
     global _semaphore
     key = doi.lower().strip()
     existing = _jobs.get(key)
     # A finished job's outcome (including its failure reason) is what a
     # retrying caller needs to see; only start over once it is stale.
     if existing and (not existing[0].done() or time.monotonic() - existing[1] < _REPORT_SECONDS):
+        if not managed:
+            _progress[key]["legacy"] = True
         return existing[0]
     if _semaphore is None:
         _semaphore = asyncio.Semaphore(4)
 
-    _progress[key] = {"queued": time.monotonic(), "started": None}
+    state = {"queued": time.monotonic(), "started": None, "waiters": 0, "legacy": not managed}
+    _progress[key] = state
 
     async def run():
         async def work():
-            _progress[key]["started"] = time.monotonic()
+            state["started"] = time.monotonic()
+            token = _stage.set(state)
             try:
                 return await factory()
             except Exception as exc:
                 # Store an outcome rather than leaving an unobserved task
                 # exception when the client has already received partial data.
                 return exc
+            finally:
+                _stage.reset(token)
         if not acquire_slot:
             return await work()
         async with _semaphore:

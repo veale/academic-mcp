@@ -23,7 +23,7 @@ def test_no_module_opens_its_own_scrapling_connection():
         if path.name == "scrapling_client.py":
             continue
         text = path.read_text(encoding="utf-8")
-        if re.search(r"\bstreamablehttp_client\b", text):
+        if re.search(r"\bstreamable_?http_client\b", text):
             offenders.append(str(path.relative_to(SRC)))
     assert offenders == [], f"open Scrapling sessions via scrapling_client.scrapling_session: {offenders}"
 
@@ -51,12 +51,12 @@ async def test_session_sends_the_token(monkeypatch):
     class Stop(Exception):
         pass
 
-    def fake_client(url, headers=None, **kw):
-        seen.update(url=url, headers=headers)
+    def fake_client(url, http_client):
+        seen.update(url=url, headers=dict(http_client.headers))
         raise Stop
 
     import mcp.client.streamable_http as sh
-    monkeypatch.setattr(sh, "streamablehttp_client", fake_client)
+    monkeypatch.setattr(sh, "streamable_http_client", fake_client)
     monkeypatch.setattr(config, "scrapling_mcp_url", "http://scrapling-mcp:8000/mcp")
     monkeypatch.setattr(config, "scrapling_mcp_auth_token", "secret")
     try:
@@ -64,4 +64,5 @@ async def test_session_sends_the_token(monkeypatch):
             pass
     except Stop:
         pass
-    assert seen == {"url": "http://scrapling-mcp:8000/mcp", "headers": {"Authorization": "Bearer secret"}}
+    assert seen["url"] == "http://scrapling-mcp:8000/mcp"
+    assert seen["headers"]["authorization"] == "Bearer secret"

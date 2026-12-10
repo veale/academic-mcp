@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import asynccontextmanager
-from datetime import timedelta
 from typing import AsyncIterator
 
 from .config import config
@@ -77,16 +76,15 @@ async def scrapling_session(
         raise ScraplingUnavailable("SCRAPLING_MCP_URL is not set")
     try:
         from mcp.client.session import ClientSession
-        from mcp.client.streamable_http import streamablehttp_client
+        from mcp.client.streamable_http import streamable_http_client
+        from httpx2 import AsyncClient, Timeout
     except ImportError as exc:  # pragma: no cover - depends on install extras
         raise ScraplingUnavailable("MCP client SDK not installed (pip install 'mcp[cli]')") from exc
 
-    async with streamablehttp_client(
-        url,
-        headers=auth_headers(),
-        timeout=timedelta(seconds=connect_timeout),
-        sse_read_timeout=timedelta(seconds=read_timeout),
-    ) as (read_stream, write_stream, _):
+    async with (
+        AsyncClient(headers=auth_headers(), timeout=Timeout(read_timeout, connect=connect_timeout)) as client,
+        streamable_http_client(url, http_client=client) as (read_stream, write_stream),
+    ):
         async with ClientSession(read_stream, write_stream) as session:
             await session.initialize()
             yield session
@@ -107,7 +105,7 @@ async def call_tool(session, name: str, arguments: dict):
     """``session.call_tool`` that waits and retries while the browser is busy."""
     result = await session.call_tool(name, arguments)
     for delay in _BUSY_DELAYS:
-        if not (getattr(result, "isError", False) and _BUSY in result_text(result)):
+        if not (getattr(result, "is_error", False) and _BUSY in result_text(result)):
             break
         logger.info("Scrapling busy; retrying %s in %.0f s", name, delay)
         await asyncio.sleep(delay)

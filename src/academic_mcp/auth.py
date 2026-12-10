@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+from hashlib import sha256
 
 from starlette.applications import Starlette
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -64,6 +65,7 @@ class _ApiKeyMiddleware:
         if not secrets.compare_digest(presented, self._expected):
             await self._reject(send, "invalid_api_key")
             return
+        scope["academic_mcp.task_owner"] = "bearer:" + sha256(presented.encode()).hexdigest()
         await self.app(scope, receive, send)
 
     @staticmethod
