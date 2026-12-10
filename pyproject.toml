@@ -10,6 +10,7 @@ requires-python = ">=3.12"
 dependencies = [
     "mcp[cli]>=2.3.0,<3",
     "jsonschema>=4.20.0",
+    "citeproc-py>=0.9.0",    # OSCOLA footnotes for the research report
     "httpx2>=2",  # HTTP client used by the MCP SDK's Scrapling transport
     "httpx[http2,socks]>=0.27.0",  # http2 lets pooled clients multiplex
     "pymupdf>=1.24.0",       # PDF text extraction (fitz)

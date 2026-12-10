@@ -783,6 +783,46 @@ async def search_by_isbn(isbn13: str) -> Optional[ZoteroItem]:
         await conn.close()
 
 
+async def holding_by_doi(doi: str) -> Optional[dict]:
+    """The library's best copy of a DOI, with its PDF attachment and pinned citekey.
+
+    Returns ``{"item_key", "library_type", "group_id", "attachment_key",
+    "citation_key", "date_modified"}`` or ``None``.
+    """
+    item = await search_by_doi(doi)
+    if item is None:
+        return None
+    conn = await _get_connection()
+    attachments: list[dict] = []
+    try:
+        cursor = await conn.execute(
+            "SELECT itemID FROM items WHERE key = ? AND libraryID = ?", (item.key, item.libraryID))
+        row = await cursor.fetchone()
+        if row:
+            attachments = await _pdf_attachments(conn, row["itemID"])
+    except Exception as e:
+        logger.debug("Attachment lookup failed for %s: %s", item.key, e)
+    return {
+        "item_key": item.key,
+        "library_type": item.libraryType or "user",
+        "group_id": item.groupID,
+        "attachment_key": attachments[0]["key"] if attachments else None,
+        "citation_key": citation_key_of(item),
+        "date_modified": item.dateModified or "",
+    }
+
+
+def citation_key_of(item: ZoteroItem) -> str:
+    """A Better BibTeX key pinned on the item (native field or 'Citation Key:' in Extra)."""
+    key = (item.fields or {}).get("citationKey") or ""
+    if not key:
+        for line in (item.extra or "").splitlines():
+            if line.lower().startswith("citation key:"):
+                key = line.split(":", 1)[1].strip()
+                break
+    return key if re.fullmatch(r"[^\s{},%#~\\]+", key or "") else ""
+
+
 async def _pdf_attachments(conn: aiosqlite.Connection, item_id: int) -> list[dict]:
     """Non-trashed PDF attachments of *item_id*, oldest first."""
     cursor = await conn.execute("""

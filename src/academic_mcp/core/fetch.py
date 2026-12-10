@@ -848,6 +848,19 @@ def _apply_mode_filter(
     range_end: int | None,
 ) -> FetchedArticle:
     """Apply mode filter: populate structured fields, set fa.text to raw slice."""
+    fa = _apply_mode_filter_inner(cached, mode, section_name, range_start, range_end)
+    if not fa.total_chars:
+        fa.total_chars = len(cached.text or "")
+    return fa
+
+
+def _apply_mode_filter_inner(
+    cached: "text_cache.CachedArticle",
+    mode: str,
+    section_name: str | None,
+    range_start: int | None,
+    range_end: int | None,
+) -> FetchedArticle:
     doi = cached.doi
     # HTML full text is a successful retrieval too. Save its citation even
     # when the publisher exposes no downloadable PDF; a later PDF fetch can
@@ -2922,6 +2935,10 @@ async def fetch_article(
         identifier = ArticleId(doi=resolved.doi, zotero_key=resolved.zotero_key, url=resolved.url)
         resolved_via = resolved.via
         duplicates = resolved.candidates
+    from .. import ledger
+    _requested = {"doi": identifier.doi, "zotero_key": identifier.zotero_key, "url": identifier.url}
+    _prior = {"in_cache": bool(identifier.doi) and text_cache.has_cached(identifier.doi)}
+    ledger.note_acquisition_start(**_requested, prior=_prior)
     ctx = _FetchContext()
     token = _ctx.set(ctx)
     attempts: list = []
@@ -2940,6 +2957,14 @@ async def fetch_article(
             )
             if volume is not None:
                 result = volume
+    except BaseException as exc:
+        # Close the ledger's pending acquisition: cancelled or crashed.
+        ledger.note_acquisition(
+            FetchedArticle(doi=identifier.doi or "", error=(
+                "cancelled before completion" if isinstance(exc, asyncio.CancelledError)
+                else f"{type(exc).__name__}: {exc}")),
+            attempts, ctx.rejections, requested=_requested, prior=_prior)
+        raise
     finally:
         pdf_fetcher.attempt_log.reset(attempts_token)
         _ctx.reset(token)
@@ -2978,6 +3003,7 @@ async def fetch_article(
                 ]
             except Exception as exc:
                 logger.warning("Could not queue desktop browser acquisition: %s", exc)
+    ledger.note_acquisition(result, attempts, ctx.rejections, requested=_requested, prior=_prior)
     if result.error and not result.source and _is_real_doi(result.doi):
         result.failure_hints = list(result.failure_hints) + [
             f"\nIf the user is at their computer, browser_acquisition(action='handoff', doi='{result.doi}') "

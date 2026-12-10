@@ -55,3 +55,5 @@ test_search_logic.py
 # Frontend build output and dependencies
 src/academic_mcp/webapp_dist/
 src/academic_mcp/webapp/node_modules/
+src/academic_mcp/ledger_view_dist/
+src/academic_mcp/ledger_view/node_modules/

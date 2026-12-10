@@ -95,7 +95,7 @@ def register(server):
         return DiscoverResult(
             supported_versions=[PROTOCOL],
             capabilities=server.get_capabilities(
-                protocol_version=ctx.protocol_version, extensions={EXTENSION: {}},
+                protocol_version=ctx.protocol_version, extensions={**server.extensions, EXTENSION: {}},
             ),
             instructions=server.instructions,
         )

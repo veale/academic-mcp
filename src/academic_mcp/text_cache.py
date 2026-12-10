@@ -146,6 +146,14 @@ class CachedArticle:
 # Public API
 # ---------------------------------------------------------------------------
 
+def has_cached(doi: str) -> bool:
+    """Whether text for *doi* is cached, without reading it."""
+    try:
+        return _cache_path(doi).exists()
+    except Exception:
+        return False
+
+
 def get_cached(doi: str) -> Optional[CachedArticle]:
     """Return the cached article for *doi*, or ``None`` if not cached.
 

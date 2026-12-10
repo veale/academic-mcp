@@ -126,3 +126,13 @@ def inline_pdf_workers(monkeypatch):
     async def extract(source,markdown,pages=None):
         return pdf_work._extract(source,markdown,pages)
     monkeypatch.setattr(pdf_work,'extract',extract)
+
+
+@pytest.fixture(autouse=True)
+def isolated_ledger(tmp_path, monkeypatch):
+    """Each test gets its own research-ledger database."""
+    from academic_mcp import ledger
+    monkeypatch.setenv("LEDGER_DB_PATH", str(tmp_path / "ledger.sqlite3"))
+    ledger.reset_store_for_tests(None)
+    yield
+    ledger.reset_store_for_tests(None)

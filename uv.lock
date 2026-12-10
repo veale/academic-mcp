@@ -19,6 +19,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiosqlite" },
+    { name = "citeproc-py" },
     { name = "fastapi" },
     { name = "httpx", extra = ["http2", "socks"] },
     { name = "httpx2" },
@@ -68,6 +69,7 @@ dev = [
 requires-dist = [
     { name = "aiosqlite", specifier = ">=0.20.0" },
     { name = "chromadb", marker = "extra == 'semantic'", specifier = ">=0.5.0" },
+    { name = "citeproc-py", specifier = ">=0.9.0" },
     { name = "einops", marker = "extra == 'semantic'", specifier = ">=0.7.0" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "fastembed", marker = "extra == 'fastembed'", specifier = ">=0.3.0" },
@@ -436,6 +438,18 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/7f/de/3c4c0661152cef02b5d0684fa8d0195aa36d3242e56903d211ff2acd3424/chromadb-1.5.8-cp39-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:33976c781a9d6e6386a15481a58f5bde88e68fce87925aa5f30bca4f142c8303", size = 22568047, upload-time = "2026-04-16T23:34:59.376Z" },
     { url = "https://files.pythonhosted.org/packages/4d/45/53556edcbbd273c54b81e07c1b21c79f7209ab4edf9603f94babb4ecf4f6/chromadb-1.5.8-cp39-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:9494f0cf734dcfd2976890f9e3a446fdd5ca565375ffebe0de388ce994ac1f5e", size = 23214104, upload-time = "2026-04-16T23:35:02.583Z" },
     { url = "https://files.pythonhosted.org/packages/5e/ea/d6df4e0718bde638563225c8690be110f53874d5b5fb74f347d9a7747a1f/chromadb-1.5.8-cp39-abi3-win_amd64.whl", hash = "sha256:b7490b26843c9851e1e9bb0333a1d584e5e77b5a49a78713424600af9b3a28e6", size = 23413244, upload-time = "2026-04-16T23:35:14.328Z" },
+]
+
+[[package]]
+name = "citeproc-py"
+version = "0.13.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "lxml" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/e8/1a/ead992f5b23650ad44bd955f7df5b9f1e0640d10565797c0c683c1ab1bbc/citeproc_py-0.13.0.tar.gz", hash = "sha256:f89bcb7366f63d3eebcab66667be81be75d62b6e6e050e585040fe39da7e2a97", size = 313165, upload-time = "2026-12-05T00:10:51.506Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a1/59/219e309eb1fb2e0051f0c123dab9963b8e6fbb92e1c31fa35dfd75c172e9/citeproc_py-0.13.0-py3-none-any.whl", hash = "sha256:ec7f5f463c09245ce4e779327849e6e6850a873b8f2dd06fb79adfc629b967d8", size = 397339, upload-time = "2026-12-05T00:10:50.524Z" },
 ]
 
 [[package]]

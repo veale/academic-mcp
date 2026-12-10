@@ -18,6 +18,16 @@ from academic_mcp.config import config
 from academic_mcp.core import fetch_jobs
 
 
+def without_ledger(result):
+    """A tool result with its research-ledger line removed (each call has its own ledger)."""
+    import copy
+    result = copy.deepcopy(result)
+    for item in result.get("content", []):
+        if item.get("type") == "text":
+            item["text"] = re.sub(r"\n\nledger: L-[\w-]{12}( \([^)]*\))?$", "", item["text"])
+    return result
+
+
 @pytest.fixture
 async def store(tmp_path, monkeypatch):
     monkeypatch.setattr(mcp_tasks, "GRACE_SECONDS", 0.1)
@@ -217,7 +227,7 @@ async def wait_for_wire(client, task_id, predicate):
 async def test_http_negotiation_and_result_parity(wire, monkeypatch):
     discover = (await rpc(wire, "server/discover", capability=False)).json()["result"]
     assert discover["supportedVersions"] == [mcp_tasks.PROTOCOL]
-    assert discover["capabilities"]["extensions"] == {mcp_tasks.EXTENSION: {}}
+    assert discover["capabilities"]["extensions"] == {mcp_tasks.EXTENSION: {}, "io.modelcontextprotocol/ui": {}}
 
     tool_result = CallToolResult(
         content=[TextContent(type="text", text="test")],
@@ -249,8 +259,9 @@ async def test_http_negotiation_and_result_parity(wire, monkeypatch):
     pending.set()
     inline = (await rpc(wire, "tools/call", params, capability=False)).json()["result"]
     completed = await wait_for_wire(wire, task["taskId"], lambda t: t["status"] == "completed")
-    assert completed["result"] == inline and inline["isError"]
-    assert (await rpc(wire, "tools/call", params)).json()["result"] == inline
+    assert "ledger: L-" in inline["content"][0]["text"]
+    assert without_ledger(completed["result"]) == without_ledger(inline) and inline["isError"]
+    assert without_ledger((await rpc(wire, "tools/call", params)).json()["result"]) == without_ledger(inline)
 
 
 async def test_browser_task_allows_other_research_and_uses_existing_queue(wire):
@@ -321,7 +332,7 @@ async def test_fulltext_task_waits_past_legacy_budget(wire, monkeypatch):
     assert progress["status"] == "working"
     release.set()
     complete = await wait_for_wire(wire, task["taskId"], lambda t: t["status"] == "completed")
-    assert complete["result"]["content"][0]["text"] == "Retrieved full text"
+    assert without_ledger(complete["result"])["content"][0]["text"] == "Retrieved full text"
 
 
 @pytest.mark.parametrize("shared", [False, True])
@@ -348,5 +359,5 @@ async def test_fulltext_cancellation_cleans_up_only_unshared_work(wire, monkeypa
         assert not cleaned.is_set()
         release.set()
         result = await wait_for_wire(wire, second["taskId"], lambda t: t["status"] == "completed")
-        assert result["result"]["content"][0]["text"] == "Full text is ready"
+        assert without_ledger(result["result"])["content"][0]["text"] == "Full text is ready"
     await asyncio.wait_for(cleaned.wait(), 2)

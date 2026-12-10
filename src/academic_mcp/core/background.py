@@ -186,9 +186,11 @@ def prewarm_articles(hits: list) -> None:
         return
 
     async def _runner() -> None:
-        from .. import text_cache
+        from .. import ledger, text_cache
         from .fetch import fetch_article
         from .types import ArticleId
+
+        ledger.mark_background()  # nobody asked for these: not a failure if they fail
 
         for target in targets:
             doi = target["doi"]

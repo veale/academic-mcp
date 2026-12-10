@@ -419,6 +419,49 @@ leaves only through the tunnel. Changing the VPN container's environment
 means recreating it, and then recreating the containers that share its
 namespace so they join the new one.
 
+## Research ledger and report (`show_research_report`)
+
+Every research tool call is recorded in a **research ledger**: what each query
+found (tool, sources, filters, rank), whether the paper was already in Zotero
+or the cache, each acquisition stage tried with a reason code (`http_403`,
+`paywall_detected`, `antibot_challenge`, `identity_mismatch`, …), Zotero saves,
+retraction notices, and, for every result that carried text from a paper,
+**what was sent to the model**: abstract, section list, sections, a range or
+the full text, characters sent against the whole cleaned text, sections sent
+and omitted, and whether the server cut it.
+
+- Results end with `ledger: L-…`; the model passes `ledger_id` on later calls.
+  Calls without one get a new ledger and are still tied to the caller, so
+  `show_research_report(since="2h")` collects them.
+- `show_research_report(ledger_ids=[…])` returns a 3–6 line summary. Clients
+  that support MCP Apps (`io.modelcontextprotocol/ui`) also render an
+  interactive report (`ui://academic/ledger`): status per paper, the stage
+  history, "Sent to model", Zotero state, BibLaTeX and OSCOLA copy, DOI/RIS/
+  BibLaTeX export, a one-at-a-time DOI opener and "I've added these to Zotero:
+  retry". `annotate_ledger` lets the model mark the papers its answer relied on.
+- The server knows what it **sent**, not what the model read: a client may save
+  a long result to a file or cut it. Results above known client limits are
+  flagged (`anthropic/maxResultSizeChars` on a tool raises the 50,000-character
+  threshold).
+- Background prewarming of library papers is recorded but never makes a paper
+  "failed".
+
+Citations from the report: BibLaTeX for an item in Zotero comes from Zotero's
+own BibLaTeX export (Web API), with the Better BibTeX citation key substituted
+when one is pinned on the item; Better BibTeX itself runs inside Zotero desktop
+and is not reachable from a remote server. Other entries are labelled
+approximate. OSCOLA footnotes (first-citation form) are rendered with
+citeproc-py in note mode from Zotero's CSL-JSON (or Crossref).
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `LEDGER_DB_PATH` | `<cache>/ledger.sqlite3` | Ledger database (next to the feedback inbox) |
+| `OSCOLA_CSL_PATH` | bundled `csl/oscola.csl` (OSCOLA 4th ed., CC BY-SA 3.0) | CSL file for OSCOLA notes, e.g. your own OSCOLA 5 style |
+
+The view is built from `src/academic_mcp/ledger_view` (`npm ci && npm run build`,
+done in the Docker image) into one self-contained HTML file; it makes no network
+requests of its own (deny-all CSP) and gets everything through app-only tools.
+
 ## Key Design Decisions
 
 **Zero-RAM PDF pipeline.** Every PDF fetcher (HTTP, WebDAV, Scrapling) streams directly to `PDF_CACHE_DIR` and returns a file `Path` — never a `bytes` object. PyMuPDF reads from disk via `fitz.open(filename=...)`. A 50 MB PDF uses ~64 KB of RAM (one chunk buffer) regardless of size.

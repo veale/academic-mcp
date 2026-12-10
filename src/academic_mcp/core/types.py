@@ -304,6 +304,9 @@ class FetchedArticle(BaseModel):
     word_count: int = 0
     metadata: dict = {}
     truncated: bool = False
+    # Length of the whole cleaned text this result was cut from (0 = unknown);
+    # the research ledger uses it to say what share of a work was sent.
+    total_chars: int = 0
 
     # Mode result — structured, not pre-rendered
     mode: FetchMode = FetchMode.sections

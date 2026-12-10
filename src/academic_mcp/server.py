@@ -56,7 +56,10 @@ INSTRUCTIONS = (
     "fetch_document(url=...) instead. It downloads the file (getting past blocks with the "
     "stealth browser), converts it to Markdown, and returns it whole or as a navigable "
     "section map. It does not touch Zotero unless you pass save_to_zotero=true. For a "
-    "scholarly article with a DOI, prefer fetch_fulltext."
+    "scholarly article with a DOI, prefer fetch_fulltext.\n\n"
+    "RESEARCH LEDGER: results end with 'ledger: L-…'. Pass the ledger_id you receive to every "
+    "Academic call in this research task. At the end of the research, or when the user asks what "
+    "was read, call show_research_report(ledger_ids=[...])."
 )
 
 server = Server("academic-research", instructions=INSTRUCTIONS, lifespan=mcp_tasks.lifespan)
@@ -1829,6 +1832,167 @@ TOOLS = [
 ]
 
 
+TOOLS += [
+    Tool(
+        name="show_research_report",
+        description=(
+            "Show the user what this research task found, read, fetched, failed to fetch and sent "
+            "to you, paper by paper, with Zotero status and citation actions. Call it at the end of "
+            "a research task, or when the user asks what was read or why something could not be "
+            "fetched. Pass the ledger_id(s) from earlier Academic results; since='2h' also includes "
+            "recent calls made without one. Returns a short text summary; clients with MCP Apps "
+            "also show an interactive report."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "ledger_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 20,
+                               "description": "Ledger ids ('L-…') from earlier Academic results."},
+                "since": {"type": "string",
+                          "description": "Also include ledgers active since this time: '2h', '30m', '1d' or ISO 8601."},
+                "title": {"type": "string", "maxLength": 200, "description": "Optional report title."},
+            },
+            "additionalProperties": False,
+        },
+        annotations={"readOnlyHint": True},
+    ),
+    Tool(
+        name="annotate_ledger",
+        description=(
+            "Mark which papers your answer actually relied on, so the research report can show a "
+            "'Cited in answer' column. Identify papers by DOI or by the paper id from the report."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "ledger_id": {"type": "string"},
+                "used_in_answer": {"type": "array", "items": {"type": "string"}, "maxItems": 200,
+                                   "description": "DOIs or paper ids ('p…')."},
+                "notes": {"type": "string", "maxLength": 2000},
+            },
+            "required": ["ledger_id", "used_in_answer"],
+            "additionalProperties": False,
+        },
+    ),
+]
+
+# ── The research report view (MCP Apps) ─────────────────────────────────
+LEDGER_UI_URI = "ui://academic/ledger"
+LEDGER_UI_MIME = "text/html;profile=mcp-app"
+_APP_ONLY = {"ui": {"visibility": ["app"]}}
+_IDS = {"type": "array", "items": {"type": "string", "maxLength": 20}, "minItems": 1, "maxItems": 200}
+_LEDGERS = {"type": "array", "items": {"type": "string", "maxLength": 20}, "minItems": 1, "maxItems": 20}
+
+for _tool in TOOLS:
+    if _tool.name == "show_research_report":
+        _tool.meta = {"ui": {"resourceUri": LEDGER_UI_URI}}
+
+APP_TOOLS = [
+    Tool(
+        name="ledger_get",
+        description="(Research report view only.) One page of ledger rows with summary counts.",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "ledger_ids": _LEDGERS,
+                "page": {"type": "integer", "minimum": 1, "default": 1},
+                "page_size": {"type": "integer", "minimum": 10, "maximum": 100, "default": 50},
+                "status": {"type": "array", "items": {"type": "string", "enum": [
+                    "in_zotero", "cached", "fetched_now", "abstract_only", "failed", "pending", "found"]}},
+                "q": {"type": "string", "maxLength": 200},
+                "sort": {"type": "string", "enum": ["found", "title", "year", "status", "sent"], "default": "found"},
+                "descending": {"type": "boolean", "default": False},
+            },
+            "required": ["ledger_ids"],
+            "additionalProperties": False,
+        },
+        annotations={"readOnlyHint": True},
+        _meta=_APP_ONLY,
+    ),
+    Tool(
+        name="ledger_paper_detail",
+        description="(Research report view only.) Stage history, discovery queries and deliveries for one paper.",
+        inputSchema={
+            "type": "object",
+            "properties": {"ledger_ids": _LEDGERS, "paper_id": {"type": "string", "maxLength": 20}},
+            "required": ["ledger_ids", "paper_id"],
+            "additionalProperties": False,
+        },
+        annotations={"readOnlyHint": True},
+        _meta=_APP_ONLY,
+    ),
+    Tool(
+        name="zotero_recheck",
+        description="(Research report view only.) Re-query Zotero for these papers: item and attachment present?",
+        inputSchema={
+            "type": "object",
+            "properties": {"ledger_ids": _LEDGERS, "paper_ids": _IDS},
+            "required": ["ledger_ids", "paper_ids"],
+            "additionalProperties": False,
+        },
+        annotations={"readOnlyHint": False, "idempotentHint": True, "destructiveHint": False},
+        _meta=_APP_ONLY,
+    ),
+    Tool(
+        name="cite_biblatex",
+        description="(Research report view only.) BibLaTeX for these papers.",
+        inputSchema={
+            "type": "object",
+            "properties": {"ledger_ids": _LEDGERS, "paper_ids": _IDS},
+            "required": ["ledger_ids", "paper_ids"],
+            "additionalProperties": False,
+        },
+        annotations={"readOnlyHint": True},
+        _meta=_APP_ONLY,
+    ),
+    Tool(
+        name="cite_oscola_note",
+        description="(Research report view only.) OSCOLA footnote (first-citation) form for these papers.",
+        inputSchema={
+            "type": "object",
+            "properties": {"ledger_ids": _LEDGERS, "paper_ids": _IDS},
+            "required": ["ledger_ids", "paper_ids"],
+            "additionalProperties": False,
+        },
+        annotations={"readOnlyHint": True},
+        _meta=_APP_ONLY,
+    ),
+    Tool(
+        name="export_failed",
+        description="(Research report view only.) DOIs, RIS or BibLaTeX text for these papers.",
+        inputSchema={
+            "type": "object",
+            "properties": {"ledger_ids": _LEDGERS, "paper_ids": _IDS,
+                           "format": {"type": "string", "enum": ["dois", "ris", "bib"]}},
+            "required": ["ledger_ids", "paper_ids", "format"],
+            "additionalProperties": False,
+        },
+        annotations={"readOnlyHint": True},
+        _meta=_APP_ONLY,
+    ),
+]
+APP_TOOL_NAMES = {t.name for t in APP_TOOLS}
+TOOLS += APP_TOOLS
+
+# Tools that do not take part in the research ledger: housekeeping, feedback,
+# the OpenAI-compatible pair (fixed schemas) and the ledger's own tools.
+NON_LEDGER_TOOLS = {
+    "search", "fetch", "submit_feedback", "list_feedback", "get_feedback", "update_feedback",
+    "source_health", "semantic_index_status", "semantic_index_rebuild", "refresh_zotero_index",
+    "list_zotero_libraries", "zotero_import_status", "browser_acquisition",
+    "show_research_report", "annotate_ledger", *APP_TOOL_NAMES,
+}
+
+_LEDGER_ID_PROPERTY = {
+    "type": "string",
+    "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every "
+                   "call in the same research task. Omit on the first call: one is created.",
+}
+for _tool in TOOLS:
+    if _tool.name not in NON_LEDGER_TOOLS:
+        _tool.input_schema.setdefault("properties", {})["ledger_id"] = _LEDGER_ID_PROPERTY
+
+
 async def list_tools() -> list[Tool]:
     # search_policy needs a personal Overton key; hide it rather than offer a
     # tool that can only fail.
@@ -1852,7 +2016,26 @@ for tool in TOOLS:
         tool.description += " May run as a background MCP task on clients that support it; results arrive when complete."
 
 
+_ui_clients_seen: set[tuple[str, bool]] = set()
+
+
+def _note_client_ui_support(ctx) -> None:
+    """Log, once per client, whether it advertises MCP Apps (io.modelcontextprotocol/ui)."""
+    try:
+        caps = getattr(ctx.session, "client_capabilities", None)
+        ext = (getattr(caps, "extensions", None) or {}) if caps else {}
+        params = getattr(ctx.session, "client_params", None)
+        name = getattr(getattr(params, "client_info", None), "name", None) or "unknown"
+        seen = (str(name)[:60], "io.modelcontextprotocol/ui" in ext)
+        if seen not in _ui_clients_seen:
+            _ui_clients_seen.add(seen)
+            logger.info("tools/list from client %r; MCP Apps advertised: %s", seen[0], seen[1])
+    except Exception:
+        pass
+
+
 async def _list_tools_rpc(ctx, params):
+    _note_client_ui_support(ctx)
     return ListToolsResult(tools=await list_tools())
 
 
@@ -1866,7 +2049,36 @@ async def _call_tool_rpc(ctx, params):
         except jsonschema.ValidationError as exc:
             return _error_result(f"Input validation error: {exc.message}")
 
+    owner = mcp_tasks.owner(ctx)
+    requested_ledger = arguments.pop("ledger_id", None) if name not in NON_LEDGER_TOOLS else None
+
     async def run_tool():
+        if name in NON_LEDGER_TOOLS or tool is None:
+            if name in ("show_research_report", "annotate_ledger"):
+                return await _ledger_tool(name, arguments, owner)
+            if name in APP_TOOL_NAMES:
+                return await _app_tool(name, arguments, owner)
+            return await _plain_tool()
+        from . import ledger
+        max_chars = (tool.meta or {}).get("anthropic/maxResultSizeChars") if tool else None
+        scope, token = ledger.begin_call(name, owner, requested_ledger, arguments, max_chars)
+        result = None
+        try:
+            result = await _plain_tool()
+        finally:
+            content = list(result.content) if result is not None else []
+            deliveries = _deliveries_of(content)
+            if result is not None and scope is not None:
+                line = f"ledger: {scope.ledger_id}" + (f" ({scope.note})" if scope.note else "")
+                content = _strip_ledger_meta(content)
+                content = _append_line(content, line)
+                # Never mutate the handler's object: it may be cached or shared.
+                result = result.model_copy(update={"content": content})
+            chars = sum(len(getattr(c, "text", "") or "") for c in content)
+            ledger.end_call(scope, token, chars, bool(result is None or result.is_error), deliveries)
+        return result
+
+    async def _plain_tool():
         result = await call_tool(name, arguments)
         if isinstance(result, CallToolResult):
             return result
@@ -1902,6 +2114,48 @@ async def _call_tool_rpc(ctx, params):
     )
 
 
+def _ledger_ui_meta() -> dict:
+    return {"ui": {
+        # The view gets every byte through this server's tools: no network at all.
+        "csp": {"connectDomains": [], "resourceDomains": [], "frameDomains": [], "baseUriDomains": []},
+        "permissions": {"clipboardWrite": {}},
+        "prefersBorder": True,
+    }}
+
+
+def _ledger_ui_html() -> str:
+    path = Path(__file__).parent / "ledger_view_dist" / "index.html"
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return ("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Research report</title></head>"
+                "<body><p>The research report view has not been built on this server "
+                "(src/academic_mcp/ledger_view: npm run build).</p></body></html>")
+
+
+async def _list_resources_rpc(ctx, params):
+    from mcp.types import ListResourcesResult, Resource
+    return ListResourcesResult(resources=[Resource(
+        uri=LEDGER_UI_URI, name="research_report_view", title="Research report",
+        description="Interactive report of what a research task found, read and sent to the model.",
+        mimeType=LEDGER_UI_MIME, _meta=_ledger_ui_meta(),
+    )])
+
+
+async def _read_resource_rpc(ctx, params):
+    from mcp.types import ReadResourceResult, TextResourceContents
+    if str(params.uri) != LEDGER_UI_URI:
+        raise MCPError(code=-32002, message=f"Resource not found: {params.uri}")
+    return ReadResourceResult(contents=[TextResourceContents(
+        uri=LEDGER_UI_URI, mimeType=LEDGER_UI_MIME, text=_ledger_ui_html(), _meta=_ledger_ui_meta(),
+    )])
+
+
+from mcp.types import ReadResourceRequestParams  # noqa: E402
+
+server.add_request_handler("resources/list", PaginatedRequestParams, _list_resources_rpc)
+server.add_request_handler("resources/read", ReadResourceRequestParams, _read_resource_rpc)
+server.extensions["io.modelcontextprotocol/ui"] = {}
 server.add_request_handler("tools/list", PaginatedRequestParams, _list_tools_rpc)
 server.add_request_handler("tools/call", CallToolRequestParams, _call_tool_rpc)
 mcp_tasks.register(server)
@@ -2072,6 +2326,204 @@ def _error_result(message: str) -> CallToolResult:
         content=[TextContent(type="text", text=message)],
         isError=True,
     )
+
+
+def _strip_ledger_meta(content: list) -> list:
+    out = []
+    for item in content:
+        meta = getattr(item, "meta", None)
+        if isinstance(item, TextContent) and meta and DELIVERY_META in meta:
+            rest = {k: v for k, v in meta.items() if k != DELIVERY_META}
+            item = TextContent(type="text", text=item.text, _meta=rest or None)
+        out.append(item)
+    return out
+
+
+def _append_line(content: list, line: str) -> list:
+    """Append a line to the last text item (or add one)."""
+    for i in range(len(content) - 1, -1, -1):
+        item = content[i]
+        if isinstance(item, TextContent):
+            content[i] = TextContent(type="text", text=(item.text.rstrip("\n") + "\n\n" + line), _meta=item.meta)
+            return content
+    return content + [TextContent(type="text", text=line)]
+
+
+_STATUS_ORDER = {"failed": 0, "pending": 1, "abstract_only": 2, "found": 3,
+                 "fetched_now": 4, "cached": 5, "in_zotero": 6}
+
+
+def _compact_row(row: dict) -> dict:
+    """A table row for the view: enough to render, no stage histories."""
+    sent = row["sent"]
+    return {
+        "paper_id": row["paper_id"], "ledger_id": row["ledger_id"], "doi": row["doi"],
+        "title": (row["title"] or "")[:300], "authors": row["authors"][:3],
+        "authors_more": max(0, len(row["authors"]) - 3), "year": row["year"],
+        "venue": (row["venue"] or "")[:160] or None, "url": row["url"], "status": row["status"],
+        "queries": row["queries"][:3], "queries_more": max(0, len(row["queries"]) - 3),
+        "sources": row["sources"][:6], "best_rank": row["best_rank"],
+        "last_stage": row["last_stage"], "last_reason": row["last_reason"],
+        "zotero": {**row["zotero"], "uri": _zotero_uri(row["zotero"])},
+        "sent": {k: sent[k] for k in ("kind", "pct", "body_chars", "total_chars", "server_truncated",
+                                       "client_risk", "deliveries")}
+                | {"sections_sent": sent["sections_sent"][:12], "sections_omitted": sent["sections_omitted"][:12],
+                   "n_sent": len(sent["sections_sent"]), "n_omitted": len(sent["sections_omitted"])},
+        "retraction": row["retraction"], "cited_in_answer": row["cited_in_answer"],
+    }
+
+
+def _zotero_uri(z: dict) -> str | None:
+    from . import ledger_actions
+    return ledger_actions.zotero_uri(z.get("item_key"), z.get("library"))
+
+
+def _ledger_page(owner: str, args: dict) -> dict:
+    from . import ledger
+    report = ledger.build_report(owner, args.get("ledger_ids") or [])
+    rows = report["rows"]
+    wanted = set(args.get("status") or [])
+    if wanted:
+        rows = [r for r in rows if r["status"] in wanted]
+    q = (args.get("q") or "").strip().lower()
+    if q:
+        rows = [r for r in rows if q in " ".join(
+            [r["title"] or "", r["doi"] or "", " ".join(r["authors"]), r["venue"] or "", " ".join(r["queries"])]
+        ).lower()]
+    sort = args.get("sort") or "found"
+    keys = {
+        "title": lambda r: (r["title"] or "").lower(),
+        "year": lambda r: str(r["year"] or ""),
+        "status": lambda r: _STATUS_ORDER.get(r["status"], 9),
+        "sent": lambda r: (r["sent"]["pct"] or 0, r["sent"]["body_chars"]),
+    }
+    if sort in keys:
+        rows = sorted(rows, key=keys[sort])
+    if args.get("descending"):
+        rows = list(reversed(rows))
+    size = int(args.get("page_size") or 50)
+    pages = max(1, -(-len(rows) // size))
+    page = min(max(1, int(args.get("page") or 1)), pages)
+    failed_ids = [r["paper_id"] for r in report["rows"] if r["status"] == "failed"]
+    title = None
+    if report["ledger_ids"]:
+        t = ledger.store()._query("SELECT title FROM ledgers WHERE id = ?", (report["ledger_ids"][0],))
+        title = t[0]["title"] if t else None
+    return {
+        "schemaVersion": ledger.SCHEMA_VERSION, "ledger_ids": report["ledger_ids"], "title": title,
+        "generated_at": report["generated_at"], "counts": report["counts"],
+        "papers_total": report["papers_total"], "queries": report["queries"][:50],
+        "calls": report["calls"], "calls_flagged": report["calls_flagged"],
+        "saved_to_zotero": report["saved_to_zotero"],
+        "matching": len(rows), "page": page, "pages": pages, "page_size": size,
+        "rows": [_compact_row(r) for r in rows[(page - 1) * size: page * size]],
+        "failed_ids": failed_ids[:500],
+        "pending": report["counts"]["pending"],
+    }
+
+
+async def _app_tool(name: str, args: dict, owner: str) -> CallToolResult:
+    """Tools only the research report view calls. Results are small JSON."""
+    from . import ledger, ledger_actions
+    ledger_ids = args.get("ledger_ids") or []
+    owned = await asyncio.to_thread(ledger.store().owned_ledgers, owner, ledger_ids, None)
+    if not owned:
+        return _error_result("Unknown ledger.")
+    try:
+        if name == "ledger_get":
+            data = await asyncio.to_thread(_ledger_page, owner, {**args, "ledger_ids": owned})
+            summary = f"{data['matching']} of {data['papers_total']} papers (page {data['page']}/{data['pages']})."
+        elif name == "ledger_paper_detail":
+            data = await asyncio.to_thread(ledger.paper_detail, owner, owned, args["paper_id"])
+            if data is None:
+                return _error_result("Paper not in this report.")
+            summary = f"{len(data['events'])} events for {args['paper_id']}."
+        elif name == "zotero_recheck":
+            data = await ledger_actions.zotero_recheck(owner, owned, args["paper_ids"])
+            summary = f"{data['now_with_attachment']} of {len(data['results'])} now have a PDF in Zotero."
+        elif name == "cite_biblatex":
+            data = await ledger_actions.cite_biblatex(owner, owned, args["paper_ids"])
+            summary = f"BibLaTeX for {len(data['entries'])} paper(s)."
+        elif name == "cite_oscola_note":
+            data = await ledger_actions.cite_oscola_note(owner, owned, args["paper_ids"])
+            summary = f"OSCOLA notes for {len(data['entries'])} paper(s)."
+        else:  # export_failed
+            data = await ledger_actions.export_papers(owner, owned, args["paper_ids"], args["format"])
+            summary = f"{data['format']} export of {data['count']} paper(s)."
+    except ledger_actions.ActionError as exc:
+        return _error_result(str(exc))
+    return CallToolResult(content=[TextContent(type="text", text=summary)], structured_content=data)
+
+
+async def _fill_untitled(owner: str, ledger_ids: list[str]) -> None:
+    """Papers known only by DOI (a fetch that failed) get a title from Crossref."""
+    from . import ledger
+    todo = await asyncio.to_thread(ledger.untitled_dois, owner, ledger_ids)
+    if not todo:
+        return
+    from .core.export import _hit_for_doi
+    sem = asyncio.Semaphore(6)
+
+    async def one(lid, doi):
+        async with sem:
+            try:
+                hit = await asyncio.wait_for(_hit_for_doi(doi), timeout=8)
+            except Exception:
+                return
+        if hit:
+            await asyncio.to_thread(ledger.fill_metadata, lid, doi, {
+                "title": hit.title, "authors": hit.authors, "year": hit.year, "venue": hit.venue})
+
+    await asyncio.gather(*(one(lid, doi) for lid, doi in todo))
+
+
+async def _ledger_tool(name: str, args: dict, owner: str) -> CallToolResult:
+    from . import ledger
+    if name == "show_research_report":
+        await _fill_untitled(owner, args.get("ledger_ids") or [])
+        try:
+            report = await asyncio.to_thread(
+                ledger.build_report, owner, args.get("ledger_ids") or [], args.get("since"))
+        except ValueError as exc:
+            return _error_result(str(exc))
+        if not report["ledger_ids"] and not args.get("since"):
+            return _error_result(
+                "No ledger to report on: pass ledger_ids from earlier Academic results "
+                "(the 'ledger: L-…' line), or since='2h'.")
+        title = (args.get("title") or "").strip() or None
+        if title:
+            for lid in report["ledger_ids"]:
+                await asyncio.to_thread(ledger.store().set_title, lid, title)
+        return CallToolResult(
+            content=[TextContent(type="text", text=ledger.summary_text(report, title))],
+            structured_content={
+                "schemaVersion": ledger.SCHEMA_VERSION, "ledger_ids": report["ledger_ids"],
+                "title": title, "counts": report["counts"], "papers_total": report["papers_total"],
+            },
+        )
+    # annotate_ledger
+    lid = args["ledger_id"].strip()
+    s = ledger.store()
+    if await asyncio.to_thread(s.owner_of, lid) != owner:
+        return _error_result(f"Unknown ledger {lid}.")
+    wanted = [str(x).strip() for x in args.get("used_in_answer") or [] if str(x).strip()]
+    by_doi = {}
+    for row in await asyncio.to_thread(s.papers, [lid]):
+        if row["doi"]:
+            by_doi[row["doi"]] = row["paper_id"]
+    pids, unknown = [], []
+    for w in wanted:
+        if ledger.PAPER_ID_RE.match(w):
+            pids.append(w)
+        elif ledger.normalize_doi(w) in by_doi:
+            pids.append(by_doi[ledger.normalize_doi(w)])
+        else:
+            unknown.append(w)
+    n = await asyncio.to_thread(s.annotate, lid, pids, True, args.get("notes"))
+    text = f"Marked {n} paper(s) as cited in the answer (ledger {lid})."
+    if unknown or n < len(pids):
+        text += f" Not in this ledger: {', '.join(unknown[:10]) or str(len(pids) - n) + ' id(s)'}."
+    return CallToolResult(content=[TextContent(type="text", text=text)])
 
 
 def _compat_id(hit: Any) -> tuple[str, str] | None:
@@ -2261,6 +2713,10 @@ async def _handle_scite_check_retractions(args: dict) -> list[TextContent]:
                     "title": it.get("title") or "(untitled)",
                 })
 
+    from . import ledger
+    for row in flagged:
+        ledger.note_retraction(doi=row["doi"], status="notice",
+                               detail="scite retraction/correction notice", only_existing=True)
     lines = [
         f"Scanned {len(doi_to_item)} DOI-bearing Zotero items.",
         f"Flagged by Scite retraction/correction notices: {len(flagged)}",
@@ -2874,6 +3330,12 @@ async def _search_response(args: dict) -> list[TextContent]:
         for i, r in enumerate(hits):
             text += _render_search_hit(i, r, _current_year)
             displayed.append(r)
+
+    # Ledger: only what the model was shown (each list is capped at limit).
+    from . import ledger
+    ledger.note_discovery(displayed, query, abstracts_sent=True, abstract_chars=400, filters={
+        k: args[k] for k in ("source", "start_year", "end_year", "venue", "domain_hint", "semantic", "limit")
+        if args.get(k) is not None})
 
     # Footer: ready-to-paste exclude_dois list for citation-based widening.
     _result_dois = [r.doi for r in displayed if r.doi]
@@ -3670,8 +4132,79 @@ def _format_failure(fa) -> list[TextContent]:
     return [TextContent(type="text", text=text)]
 
 
+DELIVERY_META = "academic/ledger_delivery"
+
+
+def _with_deliveries(item: TextContent, deliveries: list[dict]) -> TextContent:
+    """Attach ledger delivery records to a result item (harvested and removed in tools/call)."""
+    if not deliveries:
+        return item
+    meta = dict(item.meta or {})
+    meta[DELIVERY_META] = list(meta.get(DELIVERY_META) or []) + deliveries
+    return TextContent(type="text", text=item.text, _meta=meta)
+
+
+def _deliveries_of(items) -> list[dict]:
+    out: list[dict] = []
+    for item in items or []:
+        meta = getattr(item, "meta", None) or {}
+        out.extend(meta.get(DELIVERY_META) or [])
+    return out
+
+
+def _fa_paper(fa) -> dict:
+    meta = fa.metadata or {}
+    doi = fa.doi or ""
+    return {
+        "doi": doi if doi and not doi.startswith(("url:", "zotero:", "isbn:")) else None,
+        "title": meta.get("title"), "authors": meta.get("authors"), "year": meta.get("year"),
+        "venue": meta.get("venue"), "zotero_key": meta.get("zotero_key"),
+        "url": meta.get("url") or (doi[4:] if doi.startswith("url:") else None),
+    }
+
+
+def _fa_delivery(fa, sent_text: str) -> dict | None:
+    """What part of the work a formatted fetch result put in front of the model."""
+    from . import ledger
+    from .core.types import FetchMode
+    if fa.error or fa.failure_hints:
+        return None
+    titles = [s.title for s in (fa.available_sections or []) if not s.is_infill]
+    cut = "[... TRUNCATED ...]" in sent_text[-200:]
+    body = len(fa.text or "")
+    if fa.mode == FetchMode.sections:
+        return ledger.delivery_record(paper=_fa_paper(fa), kind="section_map", body_chars=0,
+                                      total_chars=fa.total_chars, sections_omitted=titles)
+    if fa.mode == FetchMode.section:
+        sent = [fa.matched_section.title] if fa.matched_section else []
+        if cut:
+            body = min(body, config.max_context_length)
+        return ledger.delivery_record(
+            paper=_fa_paper(fa), kind="sections", body_chars=body, total_chars=fa.total_chars,
+            sections_sent=sent, sections_omitted=[t for t in titles if t not in sent], server_truncated=cut)
+    if fa.mode == FetchMode.preview:
+        sent = [c.section_title for c in fa.preview_chunks if c.section_title]
+        body = sum(len(c.text) for c in fa.preview_chunks) or min(body, 2000)
+        return ledger.delivery_record(
+            paper=_fa_paper(fa), kind="preview", body_chars=body, total_chars=fa.total_chars,
+            sections_sent=[f"{t} (opening)" for t in sent], server_truncated=True)
+    if fa.mode == FetchMode.range:
+        return ledger.delivery_record(paper=_fa_paper(fa), kind="range", body_chars=body,
+                                      total_chars=fa.total_chars, server_truncated=bool(fa.truncated))
+    return ledger.delivery_record(paper=_fa_paper(fa), kind="full_text", body_chars=body,
+                                  total_chars=fa.total_chars or None, server_truncated=bool(fa.truncated))
+
+
 def _format_fetched_for_mcp(fa) -> list[TextContent]:
     """Convert a FetchedArticle's structured fields to MCP TextContent."""
+    items = _format_fetched_text(fa)
+    delivery = _fa_delivery(fa, items[-1].text if items else "")
+    if delivery and items:
+        items[-1] = _with_deliveries(items[-1], [delivery])
+    return items
+
+
+def _format_fetched_text(fa) -> list[TextContent]:
     from .core.types import FetchMode
     if fa.error and not fa.failure_hints:
         # Legacy error path: error text is already in fa.text or fa.error
@@ -3752,7 +4285,8 @@ async def _fetch_pdf_response(args: dict) -> list[TextContent]:
     out = _format_fetched_for_mcp(article)
     note = await _heinonline_save_note(article, bool(args.get("save_to_zotero", False)))
     if note and out:
-        out[-1] = TextContent(type="text", text=out[-1].text + "\n\n" + note)
+        out[-1] = _with_deliveries(TextContent(type="text", text=out[-1].text + "\n\n" + note),
+                                   _deliveries_of([out[-1]]))
     return out
 
 
@@ -3971,10 +4505,16 @@ async def _fetch_document_response(args: dict) -> list[TextContent] | CallToolRe
         save=bool(args.get("save_to_zotero", False)),
         policy_document_id=(args.get("policy_document_id") or "").strip() or None,
     )
+    from types import SimpleNamespace
+    from . import ledger
     if result.error:
         lines = [result.error]
         if result.attempts:
             lines.append("Tried:\n" + "\n".join(f"  - {a}" for a in result.attempts))
+        ledger.note_acquisition(
+            SimpleNamespace(doi="", source="", error=result.error, metadata={}, failure_hints=list(lines)),
+            [{"url": url, "via": "fetch_document", "result": str(a)} for a in (result.attempts or [])],
+            [], requested={"url": url})
         lines.append(
             "If the file needs a login, use use_proxy=true for institutional access, or ask the "
             "user to download it and share it directly."
@@ -3982,6 +4522,12 @@ async def _fetch_document_response(args: dict) -> list[TextContent] | CallToolRe
         return _error_result("\n".join(lines))
 
     fa, cached = result.article, result.cached
+    _doc_meta = cached.metadata or {}
+    ledger.note_acquisition(
+        SimpleNamespace(doi="", source=("cache" if result.from_cache else "fetch_document_conversion"),
+                        error=None, metadata={"title": _doc_meta.get("title")}, total_chars=len(cached.text or "")),
+        [], [], requested={"url": url, "title": _doc_meta.get("title")},
+        prior={"in_cache": bool(result.from_cache)})
     meta = cached.metadata or {}
     key = documents.cache_key_for(url)
     kind = meta.get("document_kind") or ""
@@ -4043,6 +4589,12 @@ async def _fetch_document_response(args: dict) -> list[TextContent] | CallToolRe
     if result.zotero:
         tail.append("\n" + result.zotero)
     text = "\n".join(header) + body + ("\n".join(tail) if tail else "")
+    if not fa.total_chars:
+        fa.total_chars = len(cached.text or "")
+    delivery = _fa_delivery(fa, text)
+    if delivery:
+        delivery["paper"] = {"url": url, "title": _doc_meta.get("title")}
+        return [_with_deliveries(TextContent(type="text", text=text), [delivery])]
     return [TextContent(type="text", text=text)]
 
 
@@ -4495,6 +5047,8 @@ async def _handle_search_and_read(args: dict) -> list[TextContent]:
             text=f"Result index {result_index} out of range (found {len(results)} results)",
         )]
 
+    from . import ledger
+    ledger.note_discovery(results, query, filters={"result_index": result_index})
     paper = results[result_index]
     await mcp_tasks.report_progress("Paper selected; retrieving full text")
     doi = paper.doi
@@ -4514,17 +5068,22 @@ async def _handle_search_and_read(args: dict) -> list[TextContent]:
                 "zotero_key": zot_key,
                 "use_proxy": use_proxy,
             })
-            return [TextContent(type="text", text=text + fetch_result[0].text)]
+            return [_with_deliveries(TextContent(type="text", text=text + fetch_result[0].text),
+                                     _deliveries_of(fetch_result))]
         url = paper.url
         if url:
             fetch_result = await _handle_fetch_pdf({
                 "url": url,
                 "use_proxy": use_proxy,
             })
-            return [TextContent(type="text", text=text + fetch_result[0].text)]
+            return [_with_deliveries(TextContent(type="text", text=text + fetch_result[0].text),
+                                     _deliveries_of(fetch_result))]
         text += "No DOI / Zotero key / URL found for this paper. Cannot fetch full text.\n"
         if paper.abstract:
             text += f"\nAbstract:\n{paper.abstract}\n"
+            return [_with_deliveries(TextContent(type="text", text=text), [ledger.delivery_record(
+                paper=ledger.hit_meta(paper), kind="abstract_only",
+                body_chars=len(paper.abstract), total_chars=None)])]
         return [TextContent(type="text", text=text)]
 
     fetch_result = await _handle_fetch_pdf({
@@ -4532,10 +5091,10 @@ async def _handle_search_and_read(args: dict) -> list[TextContent]:
         "use_proxy": use_proxy,
     })
 
-    return [TextContent(
+    return [_with_deliveries(TextContent(
         type="text",
         text=text + fetch_result[0].text,
-    )]
+    ), _deliveries_of(fetch_result))]
 
 
 async def _handle_find_pdf_urls(args: dict) -> list[TextContent]:
@@ -4693,7 +5252,12 @@ async def _handle_search_in_article(args: dict) -> list[TextContent]:
         )
     lines.append("→ No matches? Try synonyms, abbreviations, or different word forms.")
 
-    return [TextContent(type="text", text="\n".join(lines))]
+    from . import ledger
+    _passages = "\n".join(lines)
+    return [_with_deliveries(TextContent(type="text", text=_passages), [ledger.delivery_record(
+        paper={"doi": doi if str(doi).startswith("10.") else None,
+               "url": str(doi)[4:] if str(doi).startswith("url:") else None},
+        kind="passages", body_chars=len(_passages), total_chars=None)])]
 
 
 # ---------------------------------------------------------------------------
@@ -4800,6 +5364,8 @@ async def _handle_batch_sections(args: dict) -> list[TextContent]:
             cached[doi] = article
 
     # Build the combined output
+    from . import ledger
+    _batch_deliveries: list[dict] = []
     lines = []
     cached_count = len(cached)
     fetched_count = len(uncached) - len(set(uncached) - set(cached.keys()))
@@ -4838,6 +5404,12 @@ async def _handle_batch_sections(args: dict) -> list[TextContent]:
 
         article = cached[doi]
         meta = article.metadata or {}
+        _batch_deliveries.append(ledger.delivery_record(
+            paper={"doi": doi if doi.startswith("10.") else None, "title": meta.get("title"),
+                   "authors": meta.get("authors"), "year": meta.get("year"), "venue": meta.get("venue"),
+                   "zotero_key": meta.get("zotero_key")},
+            kind="section_map", body_chars=0, total_chars=len(article.text or ""),
+            sections_omitted=[str(x.get("title") or "") for x in (article.sections or []) if x.get("title")]))
 
         # Build a one-line citation from bibliographic metadata
         title = meta.get("title", "")
@@ -4924,7 +5496,7 @@ async def _handle_batch_sections(args: dict) -> list[TextContent]:
 
         lines.append("")
 
-    return [TextContent(type="text", text="\n".join(lines))]
+    return [_with_deliveries(TextContent(type="text", text="\n".join(lines)), _batch_deliveries)]
 
 
 def _batch_matches(article, term, cancelled=None):
@@ -5460,7 +6032,12 @@ async def _handle_zotero_save_items(args: dict) -> list[TextContent]:
         f"Saved {result.saved}, skipped {result.skipped}, failed {result.failed} "
         f"of {len(result.items)} item(s).\n" + "=" * 60 + "\n\n"
     )
+    from . import ledger
     for item in result.items:
+        if item.status in ("saved", "skipped") and item.zotero_key:
+            ledger.note_zotero_saved(doi=item.doi, title=item.title, item_key=item.zotero_key,
+                                     status=item.status + (f": {item.reason}" if item.reason else ""),
+                                     newly_saved=item.status == "saved")
         marker = {"saved": "✓", "skipped": "•", "failed": "✗"}.get(item.status, "?")
         text += f"{marker} {item.title or item.doi or '(untitled)'}\n"
         if item.zotero_key:

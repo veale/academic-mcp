@@ -135,6 +135,10 @@
             "description": "When true, enrich results with Scite tallies and apply a small ranking penalty for retraction/correction notices.",
             "type": "boolean"
           },
+          "ledger_id": {
+            "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every call in the same research task. Omit on the first call: one is created.",
+            "type": "string"
+          },
           "limit": {
             "default": 5,
             "description": "Max results per source (default 5, max 20)",
@@ -206,6 +210,10 @@
           "identifier": {
             "description": "DOI (e.g. '10.1234/example') or Semantic Scholar paper ID.",
             "type": "string"
+          },
+          "ledger_id": {
+            "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every call in the same research task. Omit on the first call: one is created.",
+            "type": "string"
           }
         },
         "required": [
@@ -245,6 +253,10 @@
               "title_abstract",
               "full_text"
             ],
+            "type": "string"
+          },
+          "ledger_id": {
+            "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every call in the same research task. Omit on the first call: one is created.",
             "type": "string"
           },
           "limit": {
@@ -289,6 +301,10 @@
             "description": "Optional keyword filter to narrow references to a subtopic. Example: 'randomised controlled trial' to find only RCT references. Omit to get all references.",
             "type": "string"
           },
+          "ledger_id": {
+            "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every call in the same research task. Omit on the first call: one is created.",
+            "type": "string"
+          },
           "limit": {
             "default": 25,
             "description": "Max results (default 25, max 50).",
@@ -331,6 +347,10 @@
             "description": "Optional keyword filter applied to BOTH directions. Narrows citations and references to a subtopic. Example: 'regulatory compliance' to find only compliance-related neighbours.",
             "type": "string"
           },
+          "ledger_id": {
+            "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every call in the same research task. Omit on the first call: one is created.",
+            "type": "string"
+          },
           "limit": {
             "default": 10,
             "description": "Max results per direction (default 10, max 25).",
@@ -366,6 +386,10 @@
             "description": "Optional keyword filter — narrows to chapters whose bibliographic metadata matches these terms.",
             "type": "string"
           },
+          "ledger_id": {
+            "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every call in the same research task. Omit on the first call: one is created.",
+            "type": "string"
+          },
           "limit": {
             "default": 50,
             "description": "Max chapters to return (default 50, max 100).",
@@ -394,6 +418,10 @@
           },
           "isbn": {
             "description": "ISBN-10 or ISBN-13 of a book (hyphens tolerated). Reads the whole book: Zotero copy first, then open-access copies, then the fallback service.",
+            "type": "string"
+          },
+          "ledger_id": {
+            "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every call in the same research task. Omit on the first call: one is created.",
             "type": "string"
           },
           "mode": {
@@ -464,6 +492,10 @@
       "description": "Read ANY document at a URL — PDF, Word (.docx), PowerPoint (.pptx), Excel (.xlsx/.xls), EPUB or CSV — as Markdown. Not limited to academic work: use it for reports, policy papers, guidance, judgments, consultation documents, slide decks and spreadsheets.\n\nUSE THIS WHENEVER A LINK IS A FILE RATHER THAN A WEB PAGE. Web scrapers and fetch tools such as scrapling cannot parse PDFs or Office files; they return raw bytes that are unreadable. This tool downloads the file (plain HTTP, then the institutional proxy, then a stealth browser past Cloudflare-style blocks), converts it (PDFs through the server's PDF pipeline with heading detection and OCR for scans; Office files through markitdown), and caches it.\n\nNAVIGATION (same as fetch_fulltext): mode='auto' (default) returns short documents whole and longer ones as a section map with keywords and character offsets. Then read with mode='section' (heading name; PowerPoint slides are sections, Excel sheets are sections), mode='range' (range_start/range_end), or search_in_article(ref='<url>', terms=[...]). Repeat calls are served from cache.\n\nIf the URL is an HTML page, its text is returned along with any PDF/Office links found on it — call this tool again on the link you want.\n\nZOTERO: nothing is added unless save_to_zotero=true. Set it when the document is a source worth keeping for ongoing research or citing later; it creates a Zotero 'document' item with the URL (and the PDF attached, for PDFs), skipping URLs already in the library. For scholarly articles with a DOI use fetch_fulltext, which verifies the text is the right paper.\n\nOn clients without MCP Tasks, slow downloads may return a pending response while acquisition continues. Repeat the identical call to collect the document; pending does not mean inaccessible. May run as a background MCP task on clients that support it; results arrive when complete.",
       "inputSchema": {
         "properties": {
+          "ledger_id": {
+            "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every call in the same research task. Omit on the first call: one is created.",
+            "type": "string"
+          },
           "mode": {
             "default": "auto",
             "description": "'auto' — whole text if short (≤20,000 chars), otherwise the section map. 'sections' — headings/slides/sheets with keywords and offsets. 'section' — one section by name (fuzzy). 'preview' — opening of each section. 'range' — character slice. 'full' — everything (truncated at the response limit; continue with mode='range').",
@@ -538,6 +570,10 @@
           },
           "end_year": {
             "type": "integer"
+          },
+          "ledger_id": {
+            "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every call in the same research task. Omit on the first call: one is created.",
+            "type": "string"
           },
           "limit": {
             "default": 15,
@@ -629,6 +665,10 @@
             "description": "ISO 639-3 language code, e.g. 'eng'.",
             "type": "string"
           },
+          "ledger_id": {
+            "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every call in the same research task. Omit on the first call: one is created.",
+            "type": "string"
+          },
           "limit": {
             "default": 10,
             "description": "Results to show (max 50; Overton pages hold 50).",
@@ -696,6 +736,10 @@
             "description": "Exclude papers already in your Zotero library from the candidate list, so the fetched paper is one you don't already have. Default false.",
             "type": "boolean"
           },
+          "ledger_id": {
+            "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every call in the same research task. Omit on the first call: one is created.",
+            "type": "string"
+          },
           "query": {
             "description": "Lexical keyword query for the external APIs.",
             "type": "string"
@@ -743,6 +787,10 @@
           "doi": {
             "description": "DOI of the paper",
             "type": "string"
+          },
+          "ledger_id": {
+            "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every call in the same research task. Omit on the first call: one is created.",
+            "type": "string"
           }
         },
         "required": [
@@ -756,6 +804,10 @@
       "description": "Hybrid search of your Zotero library (user library + ALL group libraries). Fuses BM25 keyword ranking over title, authors, abstract, tags, venue, and fulltext with the semantic embedding index, so a query only has to satisfy one of the two to surface: lexical finds the paper you can name, semantic finds the paper you can only describe.\n\nUse search_papers with source='all' for broader cross-database search.",
       "inputSchema": {
         "properties": {
+          "ledger_id": {
+            "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every call in the same research task. Omit on the first call: one is created.",
+            "type": "string"
+          },
           "limit": {
             "default": 10,
             "description": "Max results",
@@ -779,6 +831,10 @@
         "properties": {
           "doi": {
             "description": "DOI to search for (e.g. '10.1234/example')",
+            "type": "string"
+          },
+          "ledger_id": {
+            "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every call in the same research task. Omit on the first call: one is created.",
             "type": "string"
           }
         },
@@ -866,6 +922,10 @@
           "doi": {
             "description": "Paper DOI.",
             "type": "string"
+          },
+          "ledger_id": {
+            "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every call in the same research task. Omit on the first call: one is created.",
+            "type": "string"
           }
         },
         "required": [
@@ -881,6 +941,10 @@
         "properties": {
           "collection": {
             "description": "Optional Zotero collection key or name fragment.",
+            "type": "string"
+          },
+          "ledger_id": {
+            "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every call in the same research task. Omit on the first call: one is created.",
             "type": "string"
           },
           "limit": {
@@ -901,6 +965,10 @@
             "default": 10,
             "description": "Number of unique items to return (default 10, max 50).",
             "type": "integer"
+          },
+          "ledger_id": {
+            "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every call in the same research task. Omit on the first call: one is created.",
+            "type": "string"
           },
           "query": {
             "description": "Natural language query.",
@@ -961,6 +1029,10 @@
             "description": "DOI of the article to search within",
             "type": "string"
           },
+          "ledger_id": {
+            "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every call in the same research task. Omit on the first call: one is created.",
+            "type": "string"
+          },
           "max_matches_per_term": {
             "default": 3,
             "description": "Maximum matches to return per term (default 3, max 10)",
@@ -996,6 +1068,10 @@
             },
             "type": "array"
           },
+          "ledger_id": {
+            "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every call in the same research task. Omit on the first call: one is created.",
+            "type": "string"
+          },
           "refs": {
             "description": "Any identifiers, as for fetch_fulltext's ref: Zotero keys, citekeys, URLs, SSRN/arXiv ids or titles (+ author). Mixed freely with dois.",
             "items": {
@@ -1024,6 +1100,10 @@
             },
             "type": "array"
           },
+          "ledger_id": {
+            "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every call in the same research task. Omit on the first call: one is created.",
+            "type": "string"
+          },
           "terms": {
             "description": "1-5 search terms or short phrases",
             "items": {
@@ -1050,6 +1130,10 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "ledger_id": {
+            "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every call in the same research task. Omit on the first call: one is created.",
+            "type": "string"
           },
           "limit": {
             "default": 10,
@@ -1084,6 +1168,10 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "ledger_id": {
+            "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every call in the same research task. Omit on the first call: one is created.",
+            "type": "string"
           },
           "limit": {
             "default": 25,
@@ -1138,6 +1226,10 @@
               "type": "object"
             },
             "type": "array"
+          },
+          "ledger_id": {
+            "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every call in the same research task. Omit on the first call: one is created.",
+            "type": "string"
           }
         },
         "required": [
@@ -1165,6 +1257,10 @@
               "bibtex",
               "csl-json"
             ],
+            "type": "string"
+          },
+          "ledger_id": {
+            "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every call in the same research task. Omit on the first call: one is created.",
             "type": "string"
           }
         },
@@ -1379,6 +1475,10 @@
             "description": "Two-letter language code, e.g. 'en'.",
             "type": "string"
           },
+          "ledger_id": {
+            "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every call in the same research task. Omit on the first call: one is created.",
+            "type": "string"
+          },
           "limit": {
             "default": 15,
             "maximum": 40,
@@ -1440,6 +1540,10 @@
               "isbn"
             ],
             "type": "string"
+          },
+          "ledger_id": {
+            "description": "Research ledger id ('L-…') from an earlier Academic result; pass it on every call in the same research task. Omit on the first call: one is created.",
+            "type": "string"
           }
         },
         "required": [
@@ -1448,6 +1552,363 @@
         "type": "object"
       },
       "name": "fallback_lookup"
+    },
+    {
+      "_meta": {
+        "ui": {
+          "resourceUri": "ui://academic/ledger"
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Show the user what this research task found, read, fetched, failed to fetch and sent to you, paper by paper, with Zotero status and citation actions. Call it at the end of a research task, or when the user asks what was read or why something could not be fetched. Pass the ledger_id(s) from earlier Academic results; since='2h' also includes recent calls made without one. Returns a short text summary; clients with MCP Apps also show an interactive report.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "ledger_ids": {
+            "description": "Ledger ids ('L-…') from earlier Academic results.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
+          "since": {
+            "description": "Also include ledgers active since this time: '2h', '30m', '1d' or ISO 8601.",
+            "type": "string"
+          },
+          "title": {
+            "description": "Optional report title.",
+            "maxLength": 200,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "show_research_report"
+    },
+    {
+      "description": "Mark which papers your answer actually relied on, so the research report can show a 'Cited in answer' column. Identify papers by DOI or by the paper id from the report.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "ledger_id": {
+            "type": "string"
+          },
+          "notes": {
+            "maxLength": 2000,
+            "type": "string"
+          },
+          "used_in_answer": {
+            "description": "DOIs or paper ids ('p…').",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 200,
+            "type": "array"
+          }
+        },
+        "required": [
+          "ledger_id",
+          "used_in_answer"
+        ],
+        "type": "object"
+      },
+      "name": "annotate_ledger"
+    },
+    {
+      "_meta": {
+        "ui": {
+          "visibility": [
+            "app"
+          ]
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "(Research report view only.) One page of ledger rows with summary counts.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "descending": {
+            "default": false,
+            "type": "boolean"
+          },
+          "ledger_ids": {
+            "items": {
+              "maxLength": 20,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "page": {
+            "default": 1,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "page_size": {
+            "default": 50,
+            "maximum": 100,
+            "minimum": 10,
+            "type": "integer"
+          },
+          "q": {
+            "maxLength": 200,
+            "type": "string"
+          },
+          "sort": {
+            "default": "found",
+            "enum": [
+              "found",
+              "title",
+              "year",
+              "status",
+              "sent"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "items": {
+              "enum": [
+                "in_zotero",
+                "cached",
+                "fetched_now",
+                "abstract_only",
+                "failed",
+                "pending",
+                "found"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "ledger_ids"
+        ],
+        "type": "object"
+      },
+      "name": "ledger_get"
+    },
+    {
+      "_meta": {
+        "ui": {
+          "visibility": [
+            "app"
+          ]
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "(Research report view only.) Stage history, discovery queries and deliveries for one paper.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "ledger_ids": {
+            "items": {
+              "maxLength": 20,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "paper_id": {
+            "maxLength": 20,
+            "type": "string"
+          }
+        },
+        "required": [
+          "ledger_ids",
+          "paper_id"
+        ],
+        "type": "object"
+      },
+      "name": "ledger_paper_detail"
+    },
+    {
+      "_meta": {
+        "ui": {
+          "visibility": [
+            "app"
+          ]
+        }
+      },
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      },
+      "description": "(Research report view only.) Re-query Zotero for these papers: item and attachment present?",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "ledger_ids": {
+            "items": {
+              "maxLength": 20,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "paper_ids": {
+            "items": {
+              "maxLength": 20,
+              "type": "string"
+            },
+            "maxItems": 200,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "ledger_ids",
+          "paper_ids"
+        ],
+        "type": "object"
+      },
+      "name": "zotero_recheck"
+    },
+    {
+      "_meta": {
+        "ui": {
+          "visibility": [
+            "app"
+          ]
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "(Research report view only.) BibLaTeX for these papers.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "ledger_ids": {
+            "items": {
+              "maxLength": 20,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "paper_ids": {
+            "items": {
+              "maxLength": 20,
+              "type": "string"
+            },
+            "maxItems": 200,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "ledger_ids",
+          "paper_ids"
+        ],
+        "type": "object"
+      },
+      "name": "cite_biblatex"
+    },
+    {
+      "_meta": {
+        "ui": {
+          "visibility": [
+            "app"
+          ]
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "(Research report view only.) OSCOLA footnote (first-citation) form for these papers.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "ledger_ids": {
+            "items": {
+              "maxLength": 20,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "paper_ids": {
+            "items": {
+              "maxLength": 20,
+              "type": "string"
+            },
+            "maxItems": 200,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "ledger_ids",
+          "paper_ids"
+        ],
+        "type": "object"
+      },
+      "name": "cite_oscola_note"
+    },
+    {
+      "_meta": {
+        "ui": {
+          "visibility": [
+            "app"
+          ]
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "(Research report view only.) DOIs, RIS or BibLaTeX text for these papers.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "format": {
+            "enum": [
+              "dois",
+              "ris",
+              "bib"
+            ],
+            "type": "string"
+          },
+          "ledger_ids": {
+            "items": {
+              "maxLength": 20,
+              "type": "string"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "paper_ids": {
+            "items": {
+              "maxLength": 20,
+              "type": "string"
+            },
+            "maxItems": 200,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "ledger_ids",
+          "paper_ids",
+          "format"
+        ],
+        "type": "object"
+      },
+      "name": "export_failed"
     }
   ]
 }

@@ -1,0 +1,117 @@
+/* Host variables first (MCP Apps style keys); the fallbacks follow the
+   page's colour scheme for hosts that send none. No fixed brand colours. */
+:root {
+  color-scheme: light dark;
+  --bg: var(--color-background-primary, Canvas);
+  --bg2: var(--color-background-secondary, color-mix(in srgb, CanvasText 5%, Canvas));
+  --fg: var(--color-text-primary, CanvasText);
+  --fg2: var(--color-text-secondary, color-mix(in srgb, CanvasText 70%, Canvas));
+  --line: var(--color-border-primary, color-mix(in srgb, CanvasText 18%, Canvas));
+  --line2: var(--color-border-secondary, color-mix(in srgb, CanvasText 10%, Canvas));
+  --ring: var(--color-ring-primary, Highlight);
+  --ok: var(--color-text-success, color-mix(in srgb, green 70%, CanvasText));
+  --okbg: var(--color-background-success, color-mix(in srgb, green 12%, Canvas));
+  --bad: var(--color-text-danger, color-mix(in srgb, red 75%, CanvasText));
+  --badbg: var(--color-background-danger, color-mix(in srgb, red 12%, Canvas));
+  --warn: var(--color-text-warning, color-mix(in srgb, orange 70%, CanvasText));
+  --warnbg: var(--color-background-warning, color-mix(in srgb, orange 14%, Canvas));
+  --info: var(--color-text-info, color-mix(in srgb, royalblue 75%, CanvasText));
+  --infobg: var(--color-background-info, color-mix(in srgb, royalblue 12%, Canvas));
+  --radius: var(--border-radius-md, 6px);
+  --radius-sm: var(--border-radius-sm, 4px);
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; background: transparent; color: var(--fg); }
+body {
+  font-family: var(--font-sans, system-ui, sans-serif);
+  font-size: var(--font-text-sm-size, 14px);
+  line-height: var(--font-text-sm-line-height, 1.45);
+}
+#app { padding: 12px; }
+h1 { font-size: var(--font-heading-sm-size, 17px); margin: 0 0 4px; font-weight: var(--font-weight-semibold, 600); }
+h2 { font-size: var(--font-heading-xs-size, 15px); margin: 0 0 8px; }
+p { margin: 4px 0; }
+ul, ol { margin: 4px 0; padding-left: 20px; }
+.muted, .hint { color: var(--fg2); }
+.hint { font-size: var(--font-text-xs-size, 12px); }
+.warn { color: var(--warn); }
+
+button, select, input, textarea {
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg);
+  border: var(--border-width-regular, 1px) solid var(--line);
+  border-radius: var(--radius-sm);
+}
+button { padding: 4px 10px; cursor: pointer; }
+button:hover:not(:disabled) { background: var(--bg2); }
+button:disabled { opacity: 0.55; cursor: default; }
+button.link { border: none; background: none; padding: 0; color: var(--info); text-decoration: underline; text-align: left; word-break: break-all; }
+select, input[type="search"] { padding: 3px 6px; }
+:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+
+.buttons, .toolbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 8px 0; }
+.toolbar label { display: inline-flex; gap: 4px; align-items: center; }
+.group { display: inline-flex; gap: 4px; }
+
+.counts { list-style: none; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.chip {
+  display: inline-flex; align-items: center; gap: 2px;
+  padding: 1px 8px; border-radius: var(--border-radius-full, 999px);
+  border: 1px solid var(--line2); background: var(--bg2); color: var(--fg);
+  font-size: var(--font-text-xs-size, 12px); white-space: nowrap;
+}
+button.chip { text-decoration: none; }
+button.chip.on { border-color: var(--ring); box-shadow: inset 0 0 0 1px var(--ring); }
+.s-failed { background: var(--badbg); color: var(--bad); }
+.s-in_zotero, .s-cached, .s-fetched_now { background: var(--okbg); color: var(--ok); }
+.s-abstract_only, .s-pending { background: var(--warnbg); color: var(--warn); }
+.s-cited { background: var(--infobg); color: var(--info); margin-left: 6px; }
+
+.list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.row {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 2.4fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.4fr) auto;
+  gap: 10px; align-items: start;
+  padding: 10px; border: 1px solid var(--line2); border-radius: var(--radius); background: var(--bg);
+}
+.row.selected { border-color: var(--ring); }
+.title { font-weight: var(--font-weight-semibold, 600); overflow-wrap: anywhere; }
+.meta { color: var(--fg2); font-size: var(--font-text-xs-size, 12px); overflow-wrap: anywhere; }
+.status { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
+.fail { color: var(--bad); font-size: var(--font-text-xs-size, 12px); }
+.label { color: var(--fg2); font-size: var(--font-text-xs-size, 12px); }
+.sent .risks { list-style: none; padding: 0; font-size: var(--font-text-xs-size, 12px); }
+.bar { display: block; height: 6px; margin: 4px 0; border-radius: 3px; background: var(--bg2); border: 1px solid var(--line2); overflow: hidden; }
+.bar .fill { display: block; height: 100%; background: var(--info); }
+.acts { display: flex; flex-direction: column; gap: 4px; }
+.detail { grid-column: 2 / -1; border-top: 1px solid var(--line2); padding-top: 6px; }
+.timeline { font-size: var(--font-text-xs-size, 12px); }
+.stages li.ok { color: var(--ok); }
+.stages li.bad { color: var(--bad); }
+details summary { cursor: pointer; color: var(--fg2); font-size: var(--font-text-xs-size, 12px); }
+
+.bulk { border: 1px solid var(--line); border-radius: var(--radius); padding: 8px 10px; background: var(--bg2); margin: 8px 0; }
+.bulk .scope { font-weight: var(--font-weight-medium, 500); }
+.retry { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line2); }
+.pager { display: flex; gap: 10px; align-items: center; justify-content: center; margin: 10px 0; }
+
+.modal {
+  position: fixed; inset: 12px; z-index: 10; display: flex; flex-direction: column; gap: 6px;
+  padding: 12px; background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius);
+  box-shadow: var(--shadow-lg, 0 8px 30px rgb(0 0 0 / 0.25));
+}
+.modal textarea { flex: 1; width: 100%; font-family: var(--font-mono, ui-monospace, monospace); font-size: 12px; padding: 6px; }
+.toast {
+  position: fixed; left: 12px; right: 12px; bottom: 12px; z-index: 11;
+  padding: 8px 12px; border-radius: var(--radius); background: var(--color-background-inverse, CanvasText);
+  color: var(--color-text-inverse, Canvas);
+}
+
+/* Narrow (inline in chat, mobile, ~400px): rows become stacked cards. */
+@media (max-width: 760px) {
+  .row { grid-template-columns: 24px minmax(0, 1fr); }
+  .row > .status, .row > .zot, .row > .sentcol, .row > .acts, .row > .detail { grid-column: 2; }
+  .acts { flex-direction: row; flex-wrap: wrap; }
+}

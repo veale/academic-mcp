@@ -8,6 +8,15 @@ COPY src/academic_mcp/webapp/ ./
 RUN npm run build
 # outDir is '../webapp_dist' (vite.config.ts), so output lands at /webapp_dist
 
+# ── Research report view (MCP App): one self-contained HTML file ─────────────
+FROM node:22-alpine AS ledger-view-builder
+WORKDIR /ledger_view
+COPY src/academic_mcp/ledger_view/package.json src/academic_mcp/ledger_view/package-lock.json src/academic_mcp/ledger_view/.npmrc ./
+RUN npm ci
+COPY src/academic_mcp/ledger_view/ ./
+RUN npm test && npm run build
+# outDir is '../ledger_view_dist', so output lands at /ledger_view_dist
+
 # Pin the OAuth gateway instead of downloading an architecture-specific binary
 # in the build.  This stage works for both amd64 and arm64 builds.
 FROM ghcr.io/sigbit/mcp-auth-proxy:2.9.1 AS oauth-gateway
@@ -69,6 +78,7 @@ RUN uv sync --frozen --no-install-project --extra semantic --extra semantic-open
 # Copy source and install the project itself.
 COPY src/ ./src/
 COPY --from=frontend-builder /webapp_dist/ ./src/academic_mcp/webapp_dist/
+COPY --from=ledger-view-builder /ledger_view_dist/ ./src/academic_mcp/ledger_view_dist/
 RUN uv sync --frozen --extra semantic --extra semantic-openai --extra fastembed --extra documents
 
 # Runtime env defaults.  Every one of these is overridable at `docker run` time.
