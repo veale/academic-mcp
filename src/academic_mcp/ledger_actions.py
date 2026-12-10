@@ -93,6 +93,15 @@ async def _sync_mirror() -> str | None:
             return "Zotero sync did not finish; results may be a few minutes old."
 
 
+async def _holding_by_key(key: str) -> dict | None:
+    from . import zotero_sqlite
+    try:
+        return await zotero_sqlite.holding_by_key(key)
+    except Exception as exc:
+        logger.debug("Zotero holding lookup failed for %s: %s", key, exc)
+        return None
+
+
 async def _holding(doi: str) -> dict | None:
     from . import zotero_sqlite
     try:
@@ -119,10 +128,11 @@ async def zotero_recheck(owner: str, ledger_ids: list[str], paper_ids: list[str]
     sem = asyncio.Semaphore(8)
 
     async def one(row):
-        if not row["doi"]:
-            return {"paper_id": row["paper_id"], "checked": False, "reason": "no DOI to look up"}
+        key = row["zotero"].get("item_key")
+        if not row["doi"] and not (key and ZOTERO_KEY_RE.match(key)):
+            return {"paper_id": row["paper_id"], "checked": False, "reason": "no DOI or Zotero key to look up"}
         async with sem:
-            h = await _holding(row["doi"])
+            h = await _holding(row["doi"]) if row["doi"] else await _holding_by_key(key)
         library = None
         if h:
             library = f"groups/{h['group_id']}" if h.get("library_type") == "group" and h.get("group_id") else "user"

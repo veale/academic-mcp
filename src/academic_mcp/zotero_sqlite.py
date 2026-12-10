@@ -790,6 +790,15 @@ async def holding_by_doi(doi: str) -> Optional[dict]:
     "citation_key", "date_modified"}`` or ``None``.
     """
     item = await search_by_doi(doi)
+    return await _holding_of(item)
+
+
+async def holding_by_key(key: str) -> Optional[dict]:
+    """Like holding_by_doi, for an item known by its Zotero key."""
+    return await _holding_of(await search_by_key(key))
+
+
+async def _holding_of(item: Optional[ZoteroItem]) -> Optional[dict]:
     if item is None:
         return None
     conn = await _get_connection()

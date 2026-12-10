@@ -542,6 +542,13 @@ def _paper(scope: CallScope, meta: dict) -> str | None:
     if not key:
         return None
     s = store()
+    zkey = (meta.get("zotero_key") or "").upper()
+    if zkey and not key.startswith("doi:"):
+        # The same Zotero item, first seen by title (a DOI-less search hit).
+        rows = s._query("SELECT key FROM papers WHERE ledger_id = ? AND zotero_key = ? ORDER BY first_seen LIMIT 1",
+                        (scope.ledger_id, zkey))
+        if rows:
+            return s.upsert_paper(scope.ledger_id, rows[0]["key"], meta)
     if key.startswith("doi:"):
         # Already filed (perhaps under its title) with this DOI: same row.
         rows = s._query("SELECT key FROM papers WHERE ledger_id = ? AND doi = ? ORDER BY first_seen LIMIT 1",

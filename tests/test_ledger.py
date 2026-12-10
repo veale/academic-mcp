@@ -353,3 +353,16 @@ async def test_titles_and_venues_are_plain_text():
     ledger.end_call(scope, token, 1, False, [])
     row = ledger.build_report("u", [scope.ledger_id])["rows"][0]
     assert row["title"] == "On Entities & Tags" and row["venue"] == "Law & Security"
+
+
+@pytest.mark.asyncio
+async def test_doi_less_zotero_item_is_one_paper():
+    scope, token = ledger.begin_call("search_papers", "u", None, {})
+    ledger.note_discovery([_hit(None, "A DOI-less chapter", zotero_key="V9EFIU9A", in_zotero=True)], "q")
+    ledger.note_acquisition_start(zotero_key="V9EFIU9A")
+    ledger.note_acquisition(FetchedArticle(doi="zotero:V9EFIU9A", source="zotero_local", text="t",
+                                           metadata={"zotero_key": "V9EFIU9A"}),
+                            [], [], requested={"zotero_key": "V9EFIU9A"})
+    ledger.end_call(scope, token, 1, False, [])
+    rows = ledger.build_report("u", [scope.ledger_id])["rows"]
+    assert len(rows) == 1 and rows[0]["title"] == "A DOI-less chapter" and rows[0]["status"] == "in_zotero"
