@@ -423,8 +423,12 @@ def _apply_mode_filter(
         return fa
 
     if mode == "range":
-        start = range_start or 0
+        # range_start/range_end arrive unvalidated from the caller; clamp so
+        # negative indices cannot wrap around via Python slicing and so
+        # fa.range_chars never reports out-of-bounds offsets.
+        start = min(max(range_start or 0, 0), len(cached.text))
         end = range_end or min(start + config.max_context_length, len(cached.text))
+        end = min(max(end, start), len(cached.text))
         snippet = cached.text[start:end]
         fa = _cached_article_result(cached, snippet)
         fa.mode = FetchMode.range
